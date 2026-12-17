@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { describe, useEvent } from './bridge'
+import { Reader } from './Reader'
+import { describe, output as sendOutput, recognize, useEvent } from './bridge'
 import { box, clamp, handles, rasterSize, textSize, type Rect } from './model'
 import { paint, pixel, font, textRect, damage } from './render'
 import { Session, type Props } from './session'
@@ -104,7 +105,9 @@ function Selection({ s }: { s: Session }) {
     <>
       <div className="crop" style={position(r)} />
       {s.region &&
-        handles(r).map(([key, p]) => <i className="knob" key={key} style={{ left: p.x, top: p.y }} />)}
+        handles(r).map(([key, p]) => (
+          <i className="knob" key={key} style={{ left: p.x, top: p.y }} />
+        ))}
       <div
         className="size"
         style={{
@@ -113,8 +116,15 @@ function Selection({ s }: { s: Session }) {
         }}
       >
         {size.w} × {size.h}
+        {!s.region && s.levels.length > 0 && (
+          <span>
+            　{s.level + 1}/{s.levels.length} · 滚轮切换
+          </span>
+        )}
       </div>
-      {(!s.region || (s.gesture && ['new', 'move', 'edge'].includes(s.gesture.mode))) && <Lens s={s} />}
+      {(!s.region || (s.gesture && ['new', 'move', 'edge'].includes(s.gesture.mode))) && (
+        <Lens s={s} />
+      )}
     </>
   )
 }
@@ -165,6 +175,18 @@ export function Editor(props: Props) {
       s.tip(e)
     }
   }, [s, s.history, s.draft, s.typing, showPaint, r.x, r.y, r.w, r.h])
+  useEvent('tauri://move', () => {
+    if (s.pin) schedule()
+  })
+  const timer = useRef<number>()
+  const schedule = () => {
+    clearTimeout(timer.current)
+    timer.current = window.setTimeout(s.checkpoint, 260)
+  }
+  useEffect(() => {
+    if (s.pin) schedule()
+    return () => clearTimeout(timer.current)
+  }, [s, s.history, s.opacity, s.compact, s.zoom])
   useEvent('close-pin', () => void s.close())
   useEvent('recover', () => {
     s.pass = false
@@ -173,6 +195,7 @@ export function Editor(props: Props) {
   })
   useEffect(() => {
     const blur = () => {
+      s.bypass = false
       s.draggingSpace = false
       s.dragStart = undefined
       s.menu = undefined
@@ -183,10 +206,38 @@ export function Editor(props: Props) {
     window.addEventListener('resize', s.frame)
     window.addEventListener('blur', blur)
     window.addEventListener('wheel', s.wheel, { passive: false })
-    void invoke('present', { id: s.scene.id }).catch((e) => {
-      if (describe(e) !== 'expired') void invoke('failed', { id: s.scene.id, message: describe(e) })
-      s.release()
-    })
+    void invoke('present', { id: s.scene.id })
+      .then(() => {
+        if (!s.pin) {
+          s.probe()
+          return
+        }
+        if (!s.scene.restored && props.prefs.history?.limit !== 0) {
+          try {
+            // Send one flattened frame for both the text layer and the history index.
+            if (!props.prefs.manual_ocr) {
+              const promise = recognize(s.scene, s.area, s.flattened(), true)
+              s.initialRead = { items: s.history.items, promise }
+              void promise.catch(() => {
+                /* Shown by Reader if the user opens it. */
+              })
+            } else {
+              void sendOutput(s.scene, 'record', s.area, s.flattened()).catch((e) => {
+                if (describe(e) !== 'expired') s.tip(e)
+              })
+            }
+          } catch (e) {
+            s.tip(e)
+          }
+        }
+        s.prepared = true
+        s.render()
+      })
+      .catch((e) => {
+        if (describe(e) !== 'expired')
+          void invoke('failed', { id: s.scene.id, message: describe(e) })
+        s.release()
+      })
     return () => {
       window.removeEventListener('keydown', s.key)
       window.removeEventListener('keyup', s.key)
@@ -194,6 +245,7 @@ export function Editor(props: Props) {
       window.removeEventListener('blur', blur)
       window.removeEventListener('wheel', s.wheel)
       cancelAnimationFrame(s.redraw)
+      s.stopProbe()
       clearTimeout(s.messageTimer)
     }
   }, [s])
@@ -228,8 +280,13 @@ export function Editor(props: Props) {
         <Focus s={s} />
       </div>
       {s.typing && <Input s={s} />}
-      {s.region && s.edit && !s.gesture && !s.typing && !s.menu && !s.hideBar && <Toolbar s={s} />}
-      {s.pin && <PinControls s={s} />}
+      {(s.reading || (s.prepared && !s.edit && !s.compact && !props.prefs.manual_ocr)) && (
+        <Reader s={s} />
+      )}
+      {!s.reading && s.region && s.edit && !s.gesture && !s.typing && !s.menu && !s.hideBar && (
+        <Toolbar s={s} />
+      )}
+      {!s.reading && s.pin && <PinControls s={s} />}
       {(s.notice || s.busy) && (
         <div
           role="status"

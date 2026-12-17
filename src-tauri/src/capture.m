@@ -119,3 +119,73 @@ int az_grab(void *ctx, EmitBounds emitWindow, EmitFrame emitFrame) {
         return 0;
     }
 }
+
+#import <Vision/Vision.h>
+#import <ApplicationServices/ApplicationServices.h>
+typedef void (*EmitLine)(void *, const char *, float, float, float, float, float);
+bool az_vision(void *ctx, const uint8_t *rgba, size_t width, size_t height, EmitLine emit) {
+    @autoreleasepool {
+        CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
+        CGDataProviderRef provider=CGDataProviderCreateWithData(NULL,rgba,width*height*4,NULL);
+        CGImageRef image=CGImageCreate(width,height,8,32,width*4,cs,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big,provider,NULL,false,kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider); CGColorSpaceRelease(cs);
+        if (!image) return false;
+        VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+        CGImageRelease(image);
+        VNRecognizeTextRequest *request=[VNRecognizeTextRequest new];
+        request.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
+        request.recognitionLanguages=@[@"zh-Hans",@"en-US"];
+        request.usesLanguageCorrection=NO;
+        NSError *error=nil;
+        if (![handler performRequests:@[request] error:&error]) return false;
+        for (VNRecognizedTextObservation *line in request.results) {
+            VNRecognizedText *result=[line topCandidates:1].firstObject;
+            if (!result.string.length) continue;
+            CGRect b=line.boundingBox;
+            emit(ctx,result.string.UTF8String,CGRectGetMinX(b)*width,(1-CGRectGetMaxY(b))*height,b.size.width*width,b.size.height*height,result.confidence);
+        }
+        return true;
+    }
+}
+bool az_access(bool prompt) {
+    @autoreleasepool {
+        if (!prompt) return AXIsProcessTrusted();
+        return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES});
+    }
+}
+size_t az_controls(Bounds root,int32_t x,int32_t y,Bounds *items,size_t limit){
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) return 0;
+        NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+        pid_t pid=0;
+        for(NSDictionary *window in windows){
+            if([window[(__bridge NSString*)kCGWindowLayer] intValue]!=0) continue;
+            CGRect r;
+            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge NSString*)kCGWindowBounds],&r)) continue;
+            Bounds b=bounds(r);
+            if(b.x!=root.x||b.y!=root.y||b.w!=root.w||b.h!=root.h) continue;
+            pid=[window[(__bridge NSString*)kCGWindowOwnerPID] intValue];
+            break;
+        }
+        if(pid<=0||pid==getpid())return 0;
+        AXUIElementRef app=AXUIElementCreateApplication(pid), el=NULL;
+        AXUIElementSetMessagingTimeout(app,.12);
+        AXUIElementCopyElementAtPosition(app,x,y,&el); CFRelease(app);
+        size_t count=0;
+        for(int i=0;el&&count<limit&&i<15;i++){
+            AXUIElementSetMessagingTimeout(el,.08);
+            CFTypeRef p=NULL,s=NULL,parent=NULL;CGPoint pt;CGSize sz;
+            AXUIElementCopyAttributeValue(el,kAXPositionAttribute,&p);
+            AXUIElementCopyAttributeValue(el,kAXSizeAttribute,&s);
+            if(p&&s&&CFGetTypeID(p)==AXValueGetTypeID()&&CFGetTypeID(s)==AXValueGetTypeID()&&
+                AXValueGetValue((AXValueRef)p,kAXValueCGPointType,&pt)&&AXValueGetValue((AXValueRef)s,kAXValueCGSizeType,&sz)){
+                items[count++]=bounds((CGRect){pt,sz});
+            }
+            if(p)CFRelease(p);if(s)CFRelease(s);
+            AXUIElementCopyAttributeValue(el,kAXParentAttribute,&parent);
+            CFRelease(el);el=(AXUIElementRef)parent;
+        }
+        if(el)CFRelease(el);
+        return count;
+    }
+}

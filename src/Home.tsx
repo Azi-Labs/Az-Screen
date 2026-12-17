@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import {
   PanelsTopLeft,
+  History,
   Pin,
   Settings2,
   X,
@@ -29,13 +30,14 @@ import { command, describe, mac, useEvent, win } from './bridge'
 import { toolNames, defaultTools, type Tool, type Settings } from './model'
 import brand from '../src-tauri/icons/64x64.png'
 import art from './assets/viewfinder.svg'
+import { Library, StorageSettings, Confirm } from './Library'
 import './home.css'
 type PinList = { items: [number, number, number][]; closed: number }
-const pages = ['工作台', '贴图', '设置']
+const pages = ['工作台', '贴图', '历史', '设置']
 const titles = ['截图', '剪贴板贴图', '恢复贴图']
 const hints = [
-  ['拖动', '框选区域，单击自动选中窗口'],
-  ['双击', '复制选区，双击文字可修改'],
+  ['拖动', '框选区域，单击选中控件或窗口'],
+  ['O', '识别文字，拖动框选后复制'],
   [command + ' + T', '将当前选区贴到桌面'],
   ['滚轮', '缩放贴图，按住 ' + command + ' 调透明度'],
 ]
@@ -84,7 +86,9 @@ export function Home() {
         return
       }
       if (e.repeat || e.isComposing || /^(Control|Shift|Alt|Meta)/.test(e.code)) return
-      if (!/^(Key[A-Z]|Digit\d|F\d{1,2}|Space|PrintScreen|Arrow(Up|Down|Left|Right))$/.test(e.code)) {
+      if (
+        !/^(Key[A-Z]|Digit\d|F\d{1,2}|Space|PrintScreen|Arrow(Up|Down|Left|Right))$/.test(e.code)
+      ) {
         tip('请使用字母、数字、方向键、空格或功能键')
         return
       }
@@ -133,7 +137,7 @@ export function Home() {
         </div>
       </header>
       <nav>
-        {[PanelsTopLeft, Pin, Settings2].map((Icon, i) => (
+        {[PanelsTopLeft, Pin, History, Settings2].map((Icon, i) => (
           <button
             key={i}
             aria-current={page === i}
@@ -184,7 +188,7 @@ export function Home() {
               <button
                 onClick={() => action('restore')}
                 disabled={!pins.closed}
-                title={pins.closed ? '恢复上一张贴图' : '本次还没有关闭过贴图'}
+                title={pins.closed ? '恢复上一张贴图' : '还没有可恢复的贴图'}
               >
                 <i>
                   <RotateCcw />
@@ -198,7 +202,7 @@ export function Home() {
             </section>
             <div className="sub">
               <h2>常用操作</h2>
-              <button className="link" onClick={() => go(2)}>
+              <button className="link" onClick={() => go(3)}>
                 快捷键设置
                 <ChevronRight />
               </button>
@@ -234,16 +238,14 @@ export function Home() {
                 <div className="empty">
                   <Images size={38} />
                   <h2>还没有贴图</h2>
-                  <p>截图后按 {command} + T，或直接贴出剪贴板里的图片。</p>
+                  <p>截图后按 {command} + T，或贴出剪贴板里的图片、文字和颜色。</p>
                 </div>
               ) : (
                 pins.items.map(([id, w, h], i) => (
                   <div className="row" key={id}>
                     <Pin />
                     <b>贴图 {i + 1}</b>
-                    <span>
-                      {w} × {h} px
-                    </span>
+                    <span>{w ? w + ' × ' + h + ' px' : '文字或颜色'}</span>
                     <button
                       className="link push"
                       onClick={() => invoke('manage_pin', { id, close: false })}
@@ -263,7 +265,14 @@ export function Home() {
               )}
             </section>
             <div className="sub">
-              <span>退出应用后清空恢复记录</span>
+              <span>可恢复 {pins.closed} 张，重启后仍可用</span>
+              <Confirm
+                label="清除恢复记录"
+                disabled={!pins.closed}
+                onConfirm={() =>
+                  void invoke('history_do', { kind: 'forget', id: 0 }).then(refresh).catch(tip)
+                }
+              />
               <button className="link" disabled={!pins.closed} onClick={() => action('restore')}>
                 <RotateCcw />
                 恢复上一张
@@ -272,7 +281,10 @@ export function Home() {
           </>
         )}
 
-        {page === 2 && prefs && (
+        {page === 2 && (
+          <Library tip={tip} off={prefs?.history?.limit === 0} settings={() => go(3)} />
+        )}
+        {page === 3 && prefs && (
           <>
             <h1>设置</h1>
             <div className="sub">
@@ -344,9 +356,13 @@ export function Home() {
                 </div>
               </div>
             </section>
+            <StorageSettings prefs={prefs} change={change} tip={tip} />
             <div className="sub">
               <h2>常用标注工具</h2>
-              <button className="link" onClick={() => change('tools', JSON.stringify(defaultTools))}>
+              <button
+                className="link"
+                onClick={() => change('tools', JSON.stringify(defaultTools))}
+              >
                 恢复默认
               </button>
             </div>
@@ -372,9 +388,9 @@ export function Home() {
         <span className="split" />
         <button onClick={() => go(1)}>{count} 张贴图</button>
         {prefs?.notices.length ? (
-          <button className="warn-link" onClick={() => go(2)}>
+          <button className="warn-link" onClick={() => go(3)}>
             <AlertCircle />
-            快捷键有冲突
+            设置有提示
           </button>
         ) : (
           <span className="push">
@@ -382,7 +398,7 @@ export function Home() {
           </span>
         )}
         <span className="split" />
-        v0.2.0
+        M3 · 开发版
       </footer>
       {message && (
         <div className="toast" role="status">

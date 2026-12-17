@@ -19,6 +19,7 @@ import {
   PenLine,
   Pin,
   Redo2,
+  ScanText,
   RectangleHorizontal,
   Square,
   Trash2,
@@ -145,6 +146,9 @@ export function Toolbar({ s }: { s: Session }) {
           <Redo2 />
         </button>
         <em />
+        <button title="识别文字  O" onClick={() => s.toggleRead()}>
+          <ScanText />
+        </button>
         {!s.pin && (
           <button title={'贴到桌面  ' + command + '+T'} onClick={() => s.publish('pin')}>
             <Pin />
@@ -196,7 +200,11 @@ export function Toolbar({ s }: { s: Session }) {
               <em />
               {colors.map((color) => (
                 <button key={color} title={color} onClick={() => s.change({ color })}>
-                  <i className="swatch" data-on={style.color === color} style={{ background: color }} />
+                  <i
+                    className="swatch"
+                    data-on={style.color === color}
+                    style={{ background: color }}
+                  />
                 </button>
               ))}
             </>
@@ -218,7 +226,7 @@ export function PinControls({ s }: { s: Session }) {
       <div
         className="pin-menu"
         style={{
-          top: clamp(menu.y, 2, Math.max(2, innerHeight - 229)),
+          top: clamp(menu.y, 2, Math.max(2, innerHeight - 264)),
           left: clamp(menu.x, 2, Math.max(2, innerWidth - 178)),
         }}
       >
@@ -226,6 +234,10 @@ export function PinControls({ s }: { s: Session }) {
           <PencilLine />
           {s.edit ? '完成标注' : '编辑标注'}
           <small>E</small>
+        </button>
+        <button onClick={() => s.toggleRead()}>
+          <ScanText />
+          选取文字<small>O</small>
         </button>
         <button onClick={() => s.publish('copy')}>
           <Copy />
@@ -268,6 +280,11 @@ export function PinControls({ s }: { s: Session }) {
       ) : (
         <button title="编辑标注  E" onClick={() => s.toggleEdit()}>
           <PencilLine />
+        </button>
+      )}
+      {!s.compact && (
+        <button title="选取文字  O" onClick={() => s.toggleRead()}>
+          <ScanText />
         </button>
       )}
       <button title="复制原图及标注" onClick={() => s.publish('copy')}>

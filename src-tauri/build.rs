@@ -34,7 +34,14 @@ fn main() {
             .success());
         println!("cargo:rustc-link-search=native={}", out.display());
         println!("cargo:rustc-link-lib=static=aznative");
-        for f in ["ScreenCaptureKit", "AppKit", "CoreGraphics", "Foundation"] {
+        for f in [
+            "ScreenCaptureKit",
+            "AppKit",
+            "CoreGraphics",
+            "Foundation",
+            "Vision",
+            "ApplicationServices",
+        ] {
             println!("cargo:rustc-link-lib=framework={f}");
         }
     }

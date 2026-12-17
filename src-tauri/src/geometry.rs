@@ -93,6 +93,10 @@ pub struct Scene {
     pub cursor: [i32; 2],
     pub model: Option<serde_json::Value>,
     pub pin: bool,
+    pub card: Option<String>,
+    pub restored: bool,
+    #[serde(skip)]
+    pub key: String,
     pub capture_ms: u128,
 }
 impl Scene {
@@ -110,8 +114,27 @@ impl Scene {
             cursor,
             model: None,
             pin: false,
+            card: None,
+            restored: false,
+            key: String::new(),
             capture_ms: start.elapsed().as_millis(),
         })
+    }
+    pub fn card(id: u64, bounds: Rect, value: String) -> Self {
+        Self {
+            id,
+            bounds,
+            displays: vec![bounds],
+            windows: vec![],
+            tiles: vec![],
+            cursor: [0, 0],
+            model: None,
+            pin: true,
+            card: Some(value),
+            restored: false,
+            key: String::new(),
+            capture_ms: 0,
+        }
     }
     pub fn pin(id: u64, tile: Tile, model: Option<serde_json::Value>) -> Self {
         let bounds = tile.bounds;
@@ -124,6 +147,9 @@ impl Scene {
             cursor: [0, 0],
             model,
             pin: true,
+            card: None,
+            restored: false,
+            key: String::new(),
             capture_ms: 0,
         }
     }

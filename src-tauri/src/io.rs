@@ -152,10 +152,30 @@ pub fn copy(image: &image::RgbaImage) -> Result<String, String> {
 }
 pub fn from_clipboard(id: u64) -> Result<Scene, String> {
     let mut clipboard = Clipboard::new().map_err(|_| "无法打开剪贴板")?;
-    let image = clipboard
-        .get_image()
-        .map_err(|_| "请先复制一张图片，再贴图")?;
-    pixel_len(image.width, image.height)?;
+    if let Ok(image) = clipboard.get_image() {
+        pixel_len(image.width, image.height)?;
+        return pasted(id, Some(image), None);
+    }
+    let value = clipboard
+        .get_text()
+        .map_err(|_| "请先复制图片、文字或颜色，再贴图")?;
+    validate_text(&value)?;
+    pasted(id, None, Some(value))
+}
+pub fn validate_text(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err("文字为空".into());
+    }
+    if value.len() > 256 * 1024 {
+        return Err("文字过长，请分段复制".into());
+    }
+    Ok(())
+}
+pub fn pasted(
+    id: u64,
+    image: Option<ImageData<'_>>,
+    card: Option<String>,
+) -> Result<Scene, String> {
     let [x, y] = platform::cursor();
     let screens = platform::displays();
     let screen = *screens
@@ -163,6 +183,24 @@ pub fn from_clipboard(id: u64) -> Result<Scene, String> {
         .find(|r| r.contains(x, y))
         .or(screens.first())
         .ok_or("未检测到显示器")?;
+    let Some(image) = image else {
+        let value = card.ok_or("没有可用内容")?;
+        let lines = value
+            .lines()
+            .map(|s| s.chars().count() / 24 + 1)
+            .sum::<usize>()
+            .min(13);
+        let w = 360;
+        let h = 150 + (lines as i32 - 1) * 22;
+        let b = Rect {
+            x: x - w / 2,
+            y: y - h / 2,
+            w,
+            h,
+        }
+        .fitted(screen);
+        return Ok(Scene::card(id, b, value));
+    };
     let rect = Rect {
         x: x - image.width as i32 / 2,
         y: y - image.height as i32 / 2,

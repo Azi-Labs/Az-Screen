@@ -9,6 +9,9 @@ export type Scene = {
   tiles: Tile[]
   cursor: [number, number]
   pin: boolean
+  card?: string | null
+  restored?: boolean
+  cardOpacity?: number
   model?: PinModel
   capture_ms: number
 }
@@ -75,6 +78,9 @@ export type Settings = {
   folder: string
   theme: string
   snap: boolean
+  window_only?: boolean
+  manual_ocr?: boolean
+  history?: { limit: number; mb: number }
   notices: string[]
   tools?: Tool[]
 }
@@ -236,7 +242,8 @@ export function box(m: Mark): Rect {
 export function hit(m: Mark, p: Point, tolerance = 5) {
   const b = box(m),
     pad = tolerance + m.size / 2
-  if (p.x < b.x - pad || p.y < b.y - pad || p.x > b.x + b.w + pad || p.y > b.y + b.h + pad) return false
+  if (p.x < b.x - pad || p.y < b.y - pad || p.x > b.x + b.w + pad || p.y > b.y + b.h + pad)
+    return false
   if (m.kind === 'arrow' || m.kind === 'line') return lineDistance(p, m.a, m.b) < pad
   if (m.kind === 'pen' || m.kind === 'highlighter')
     return (m.points ?? []).some(
@@ -246,7 +253,8 @@ export function hit(m: Mark, p: Point, tolerance = 5) {
   if (m.kind === 'ellipse')
     return (
       (Math.abs(
-        Math.hypot((p.x - b.x - b.w / 2) / (b.w / 2 || 1), (p.y - b.y - b.h / 2) / (b.h / 2 || 1)) - 1,
+        Math.hypot((p.x - b.x - b.w / 2) / (b.w / 2 || 1), (p.y - b.y - b.h / 2) / (b.h / 2 || 1)) -
+          1,
       ) *
         Math.min(b.w, b.h)) /
         2 <

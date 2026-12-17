@@ -23,7 +23,7 @@ import {
 } from './model'
 import type { History, Mark, PinModel, Point, Rect, Scene, Settings, Style, Tool } from './model'
 import { baseImage, paint, pixel, textRect, type Raster } from './render'
-import { describe, option, output, win, type Action } from './bridge'
+import { describe, option, output, win, type Action, type Line } from './bridge'
 export const colors = [
   '#ff454e',
   '#ff9f1a',
@@ -37,7 +37,7 @@ export const colors = [
 export const bindings: Partial<Record<string, Tool>> = {
   v: 'select',
   r: 'rect',
-  o: 'ellipse',
+  i: 'ellipse',
   l: 'line',
   a: 'arrow',
   p: 'pen',
@@ -62,6 +62,20 @@ export class Session {
   rasters: Raster[]
   space: Rect
   snap: boolean
+  controls: boolean
+  levels: Rect[] = []
+  level = 0
+  bypass = false
+  probeTimer?: number
+  pointerSeq = 0
+  // One frozen scene owns the cache. A fresh capture always starts empty.
+  candidates = new Map<string, Rect[]>()
+  reading = false
+  quickRead?: 'copy' | 'select'
+  prepared = false
+  initialRead?: { items: Mark[]; promise: Promise<Line[]> }
+  cache?: { area: string; items: Mark[]; lines: Line[] }
+  savedRevision = 0
   release: () => void
   render: () => void
   point: Point
@@ -104,6 +118,7 @@ export class Session {
     this.pin = s.pin
     this.edit = !s.pin
     this.snap = prefs.snap
+    this.controls = !prefs.window_only
     this.favorites = prefs.tools?.length ? prefs.tools : defaultTools
     this.space = s.pin ? s.tiles[0].bounds : s.bounds
     this.point = s.pin ? { x: 0, y: 0 } : { x: s.cursor[0], y: s.cursor[1] }
@@ -135,7 +150,87 @@ export class Session {
     )
   }
   get area() {
-    return this.region ?? target(this.scene, this.point, this.snap)
+    if (this.region) return this.region
+    const candidate = this.levels[this.level]
+    if (!this.bypass && candidate && contains(candidate, this.point)) return candidate
+    return target(this.scene, this.point, this.snap && !this.bypass)
+  }
+  stopProbe() {
+    ++this.pointerSeq
+    clearTimeout(this.probeTimer)
+  }
+  probe() {
+    this.stopProbe()
+    this.levels = []
+    this.level = 0
+    if (this.pin || this.region || this.gesture || this.bypass || !this.controls || !this.snap)
+      return
+    const { x, y } = this.point,
+      seq = this.pointerSeq
+    if (!this.scene.windows.some((r) => contains(r, this.point))) return
+    const key = Math.round(x) + ',' + Math.round(y)
+    const cached = this.candidates.get(key)
+    if (cached) {
+      this.levels = cached
+      return
+    }
+    this.probeTimer = window.setTimeout(() => {
+      const started = performance.now()
+      void invoke<Rect[]>('snap_controls', {
+        id: this.scene.id,
+        x: Math.round(x),
+        y: Math.round(y),
+      })
+        .then((items) => {
+          if (
+            !items?.length ||
+            this.region ||
+            this.gesture ||
+            seq !== this.pointerSeq ||
+            performance.now() - started > 240
+          )
+            return
+          this.levels = [...items, target(this.scene, this.point, true)]
+          if (this.candidates.size >= 64)
+            this.candidates.delete(this.candidates.keys().next().value!)
+          this.candidates.set(key, this.levels)
+          this.frame()
+        })
+        .catch(() => {
+          /* A window remains selectable without accessibility. */
+        })
+    }, 58)
+  }
+  toggleRead(quick?: 'copy' | 'select') {
+    if (this.busy || this.gesture || this.closing) return
+    this.finishText()
+    if (!this.region) this.region = this.area
+    this.stopProbe()
+    this.selected = undefined
+    this.panel = false
+    this.menu = undefined
+    this.draggingSpace = false
+    this.reading = !this.reading
+    this.quickRead = this.reading ? quick : undefined
+    if (this.compact) this.toggleCompact()
+    this.render()
+  }
+  flattened() {
+    const base = this.original()
+    if (!this.history.items.length) return base
+    const image = document.createElement('canvas')
+    paint(image, base, this.area, this.history.items)
+    return image
+  }
+  checkpoint = () => {
+    if (!this.pin || this.closing) return
+    void invoke('checkpoint', {
+      id: this.scene.id,
+      model: packPin(this.model()),
+      revision: ++this.savedRevision,
+    }).catch((e) => {
+      if (describe(e) !== 'expired') this.tip(e)
+    })
   }
   get items() {
     const d = this.draft
@@ -148,7 +243,10 @@ export class Session {
     return innerWidth / this.space.w
   }
   view(p: Point) {
-    return { x: (p.x - this.space.x) * this.k, y: ((p.y - this.space.y) * innerHeight) / this.space.h }
+    return {
+      x: (p.x - this.space.x) * this.k,
+      y: ((p.y - this.space.y) * innerHeight) / this.space.h,
+    }
   }
   viewRect(r: Rect) {
     return rect(this.view(r), this.view(end(r)))
@@ -194,6 +292,7 @@ export class Session {
   async close() {
     if (this.closing || this.busy) return
     this.finishText()
+    this.stopProbe()
     this.closing = true
     try {
       await invoke('dismiss', { id: this.scene.id, model: this.pin ? packPin(this.model()) : null })
@@ -213,16 +312,12 @@ export class Session {
     this.menu = undefined
     this.render()
     try {
-      const r = this.area,
-        base = this.original()
-      let image = base,
-        model: PinModel | undefined
-      if (action === 'pin')
-        model = { history: localize(this.history, r), opacity: 1, normal: r.w, compact: false, zoom: 1 }
-      else if (this.history.items.length) {
-        image = document.createElement('canvas')
-        paint(image, base, r, this.history.items)
-      }
+      const r = this.area
+      const model =
+        action === 'pin'
+          ? { history: localize(this.history, r), opacity: 1, normal: r.w, compact: false, zoom: 1 }
+          : undefined
+      const image = model ? this.original() : this.flattened()
       const msg = await output(this.scene, action, r, image, model)
       this.busy = false
       if (msg && !this.pin) await this.close()
@@ -350,12 +445,17 @@ export class Session {
     if (this.busy || this.closing || this.gesture) return
     if (e.button === 2) {
       if (this.pin) {
+        if (e.shiftKey) {
+          this.toggleRead('copy')
+          return
+        }
         this.menu = { x: e.clientX, y: e.clientY }
         this.render()
       } else this.cancel()
       return
     }
     if (e.button !== 0) return
+    if (!this.region) this.bypass = e.altKey
     e.preventDefault()
     if (this.menu) {
       this.menu = undefined
@@ -367,6 +467,7 @@ export class Session {
       return
     }
     this.panel = false
+    this.stopProbe()
     const p = (this.point = this.locate(e)),
       r = this.area
     if (this.pin && (!this.edit || this.draggingSpace)) {
@@ -386,7 +487,11 @@ export class Session {
       this.selected = undefined
     } else if (!this.region || !contains(r, p)) {
       if (this.pin) return
-      this.gesture = { ...initial, mode: 'new', region: target(this.scene, p, this.snap) }
+      this.gesture = {
+        ...initial,
+        mode: 'new',
+        region: this.region ? target(this.scene, p, this.snap && !e.altKey) : r,
+      }
       this.selected = undefined
       this.dock = undefined
     } else if (found && !this.draggingSpace && !e.altKey) {
@@ -428,9 +533,16 @@ export class Session {
       }
       return
     }
+    const previous = this.point
     const p = (this.point = this.locate(e)),
       g = this.gesture
     if (!g) {
+      if (
+        !this.region &&
+        (p.x !== previous.x || p.y !== previous.y) &&
+        !(this.levels.length && contains(this.levels[0], p) && this.level > 0)
+      )
+        this.probe()
       if (this.edit) this.frame()
       return
     }
@@ -585,15 +697,22 @@ export class Session {
     }
   }
   wheel = (e: WheelEvent) => {
+    if (e.target instanceof Element && e.target.closest('.readbar')) return
     e.preventDefault()
     if (this.busy || this.gesture || this.typing || !e.deltaY) return
     const d = e.deltaY < 0 ? 1 : -1
+    if (!this.region && this.levels.length && !this.bypass) {
+      this.level = clamp(this.level + d, 0, this.levels.length - 1)
+      this.render()
+      return
+    }
     if (this.pin && (e.ctrlKey || e.metaKey)) {
       this.opacity = clamp(Math.round(this.opacity * 20 + d) / 20, 0.1, 1)
       this.tip('不透明度 ' + Math.round(this.opacity * 100) + '%')
-    } else if (this.edit && this.activeTool !== 'select')
+    } else if (this.edit && !this.reading && this.activeTool !== 'select')
       this.change({ size: clamp(this.style.size + d, 1, 28) }, true)
-    else if (this.pin) this.scale(this.zoom * (d > 0 ? 1.1 : 1 / 1.1), { x: e.clientX, y: e.clientY })
+    else if (this.pin)
+      this.scale(this.zoom * (d > 0 ? 1.1 : 1 / 1.1), { x: e.clientX, y: e.clientY })
   }
   key = (e: KeyboardEvent) => {
     if (
@@ -605,6 +724,14 @@ export class Session {
       return
     const k = e.key.toLowerCase(),
       mod = e.ctrlKey || e.metaKey
+    if (this.reading) return
+    if (k === 'alt' && !this.pin) {
+      this.bypass = e.type === 'keydown'
+      if (!this.region) this.probe()
+      this.render()
+      e.preventDefault()
+      return
+    }
     if (e.type === 'keyup') {
       if (k === ' ') {
         this.draggingSpace = false
@@ -625,7 +752,10 @@ export class Session {
       e.preventDefault()
       return
     }
-    if (k === 'tab' && this.edit && this.region) {
+    if (k === 'o' && !mod && !e.repeat) this.toggleRead()
+    else if (this.pin && mod && k === 'a') this.toggleRead('select')
+    else if (this.pin && !mod && e.shiftKey && k === 'c') this.toggleRead('copy')
+    else if (k === 'tab' && this.edit && this.region) {
       this.hideBar = !this.hideBar
       this.panel = false
       this.render()
@@ -635,7 +765,9 @@ export class Session {
     else if (mod && k === 'a' && !this.pin) {
       const monitor = target(this.scene, this.point, false)
       this.region =
-        this.region && JSON.stringify(this.region) === JSON.stringify(monitor) ? this.space : monitor
+        this.region && JSON.stringify(this.region) === JSON.stringify(monitor)
+          ? this.space
+          : monitor
       this.render()
     } else if (mod && ['z', 'y'].includes(k)) this.undo(k === 'y' || e.shiftKey)
     else if (!mod && k === 'c' && !this.pin) void this.copyColor(e.shiftKey)
@@ -650,6 +782,7 @@ export class Session {
       if (this.current) this.replace(translate(this.current, d))
       else if (this.region && !this.pin) this.region = offset(this.region, d, this.space)
       else if (!this.pin) this.point = offset({ ...this.point, w: 1, h: 1 }, d, this.space)
+      if (!this.region) this.probe()
       this.render()
     } else if (this.pin && (k === 'e' || (mod && k === 't'))) this.toggleEdit()
     else if (this.pin && !this.edit && k === 'r') this.toggleCompact()

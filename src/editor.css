@@ -286,15 +286,200 @@
     width: 21px;
     height: 21px;
   }
-  .pin-actions button:nth-child(2) {
+  .pin-actions button[title='复制原图及标注'] {
     display: none;
   }
 }
 @media (max-width: 104px) {
-  .pin-actions button:not(:nth-child(3)) {
+  .pin-actions button:not([title='更多操作']) {
     display: none;
   }
   .pin-menu small {
     display: none;
   }
+}
+
+.reading {
+  position: fixed;
+  inset: 0;
+  cursor: crosshair;
+  touch-action: none;
+}
+.readarea,
+.readline,
+.readbox {
+  position: absolute;
+}
+.readarea {
+  overflow: hidden;
+}
+.readline {
+  cursor: text;
+  background: #668bff22;
+  border-radius: 2px;
+  box-shadow: inset 0 -1px #5175ffbd;
+}
+.readline:hover {
+  background: #7195ff4d;
+}
+.readline i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.readline i,
+.readline[data-on='true'] {
+  background: #3062ff55;
+  outline: 1px solid #3661f3;
+}
+.readbox {
+  background: #5274ff17;
+  outline: 1px dashed var(--accent);
+  pointer-events: none;
+}
+.readbar .tools button.done {
+  width: auto;
+  padding: 0 10px;
+}
+.readbar .tools span {
+  white-space: normal;
+  max-width: 270px;
+}
+.readbar .tools .read-label {
+  max-width: min(190px, 40vw);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.readbar textarea {
+  user-select: text;
+  min-width: 0;
+  resize: none;
+  height: min(36vh, 190px);
+  padding: 10px;
+  border: 1px solid #d7dfee;
+  background: #f5f8ff;
+  color: #182742;
+  font:
+    14px/1.6 'Segoe UI',
+    'Microsoft YaHei UI',
+    sans-serif;
+  border-radius: 7px;
+  outline-color: var(--accent);
+  margin: 5px;
+}
+
+.card {
+  background: #fbfcff;
+  display: flex;
+  flex-direction: column;
+  font-size: clamp(12px, 4.3vw, 38px);
+  padding: 0 3vw 3vw;
+  gap: 1.5vw;
+}
+.cardbar {
+  display: flex;
+  align-items: center;
+  gap: 1vw;
+  font-size: 0.84em;
+  padding-top: 1.5vw;
+  color: #526689;
+}
+.cardbar div {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 2vw;
+  cursor: grab;
+}
+.cardbar button {
+  width: 8vw;
+  height: 8vw;
+  border-radius: 1.7vw;
+}
+.cardbar svg[width='24'] {
+  width: 4.8vw;
+  height: 4.8vw;
+}
+.cardbar button:hover,
+.colorpin button:hover {
+  background: #e5ecff;
+  color: #334fcd;
+}
+.note,
+.card textarea {
+  user-select: text;
+  cursor: grab;
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  font: inherit;
+  flex: 1;
+  min-height: 0;
+  padding: 0 1.5vw;
+}
+.note span,
+.card textarea {
+  cursor: text;
+}
+.card textarea {
+  resize: none;
+  border: 1px solid #ccd5eb;
+  border-radius: 1vw;
+  outline-color: var(--accent);
+}
+.colorpin {
+  display: grid;
+  grid-template-columns: 29% 1fr;
+  grid-template-rows: repeat(4, 1fr);
+  gap: 1px 3vw;
+  flex: 1;
+  min-height: 0;
+}
+.colorpin i {
+  border-radius: 2.3vw;
+  grid-row: 1/5;
+  box-shadow: inset 0 0 0 1px #0d26571c;
+  cursor: grab;
+}
+.colorpin button {
+  font:
+    3.85vw/1.1 Consolas,
+    monospace;
+  justify-content: space-between;
+  padding: 0 2vw;
+  border-radius: 1.3vw;
+  gap: 0;
+}
+.colorpin button:first-of-type {
+  font-weight: bold;
+  font-size: 4.75vw;
+}
+.colorpin button svg {
+  opacity: 0.5;
+  width: 4vw;
+  height: 4vw;
+}
+.card .toast {
+  bottom: 5px;
+  pointer-events: none;
+}
+
+/* In normal pin mode only the text itself participates in hit testing. */
+.reading.passive {
+  pointer-events: none;
+}
+.passive .readline {
+  pointer-events: auto;
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+.passive .readline:hover {
+  background: #547aff1a;
+  box-shadow: inset 0 -1px #5271df80;
+}
+.passive .readline i {
+  display: none;
 }

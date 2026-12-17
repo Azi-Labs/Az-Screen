@@ -2,13 +2,17 @@ import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke } from '@tauri-apps/api/core'
 import { Home } from './Home'
+import { Card } from './Card'
 import { Editor } from './Editor'
 import { describe, win } from './bridge'
 import { raster, type Raster } from './render'
 import { unpackPin, type Scene, type Settings, type PinState } from './model'
 import './editor.css'
 type Loaded = { scene: Scene; rasters: Raster[]; prefs: Settings }
-type SharedEvent = Event & { additionalData?: { id: number; index: number }; getBuffer(): ArrayBuffer }
+type SharedEvent = Event & {
+  additionalData?: { id: number; index: number }
+  getBuffer(): ArrayBuffer
+}
 type Webview = EventTarget & { releaseBuffer(bytes: ArrayBuffer): void }
 const webview = (window as Window & { chrome?: { webview?: Webview } }).chrome?.webview
 async function readTile(scene: Scene, index: number) {
@@ -55,7 +59,11 @@ function Host() {
       const n = ++request
       const data = await invoke<(Omit<Scene, 'model'> & { model?: PinState }) | null>('scene')
       if (!data || n !== request || loading === data.id) return
-      const scene: Scene = { ...data, model: data.model ? unpackPin(data.model) : undefined }
+      const scene: Scene = {
+        ...data,
+        model: data.model && !data.card ? unpackPin(data.model) : undefined,
+        cardOpacity: data.model?.opacity,
+      }
       loading = scene.id
       show(undefined)
       try {
@@ -80,6 +88,7 @@ function Host() {
       void ready.then((remove) => remove())
     }
   }, [])
+  if (data?.scene.card != null) return <Card key={data.scene.id} scene={data.scene} />
   return data ? (
     <Editor
       key={data.scene.id}

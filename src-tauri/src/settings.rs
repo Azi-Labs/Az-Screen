@@ -9,6 +9,9 @@ pub struct Settings {
     pub folder: String,
     pub theme: String,
     pub snap: bool,
+    pub window_only: bool,
+    pub manual_ocr: bool,
+    pub history: crate::archive::Policy,
     pub tools: Vec<String>,
     #[serde(skip)]
     requested: [String; 3],
@@ -113,6 +116,16 @@ fn apply(app: &AppHandle, change: &str, value: String, index: usize) -> Result<S
     match change {
         "directory" => updated.folder = prefs.folder,
         "snap" => updated.snap = value == "true",
+        "controls" => updated.window_only = value != "true",
+        "pin_text" => updated.manual_ocr = value != "true",
+        "history" => {
+            let policy: crate::archive::Policy =
+                serde_json::from_str(&value).map_err(|_| "历史设置无效")?;
+            if policy.limit > 2000 || !(16..=4096).contains(&policy.mb) {
+                return Err("历史容量超出范围".into());
+            }
+            updated.history = policy;
+        }
         "tools" => {
             let tools: Vec<String> =
                 serde_json::from_str(&value).map_err(|_| "标注工具配置有误")?;
@@ -179,6 +192,9 @@ fn apply(app: &AppHandle, change: &str, value: String, index: usize) -> Result<S
         let _ = app.global_shortcut().unregister(old);
     }
     *st.prefs.lock().unwrap() = updated.clone();
+    if change == "history" {
+        crate::archive::apply_policy(app)?;
+    }
     Ok(updated)
 }
 #[cfg(test)]

@@ -2,8 +2,11 @@
 pub fn probe() -> Result<usize, String> {
     Ok(platform::grab()?.0.len())
 }
+mod archive;
+mod controls;
 mod geometry;
 mod io;
+mod ocr;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
@@ -37,6 +40,7 @@ struct Status {
     last_dir: Mutex<Option<std::path::PathBuf>>,
     scenes: Mutex<HashMap<String, Scene>>,
     closed: Mutex<Vec<Scene>>,
+    pin_io: Mutex<()>,
     seq: AtomicU64,
     active: AtomicU64,
     focus: AtomicUsize,
@@ -72,7 +76,11 @@ impl Status {
         closed.push(scene);
         while closed.len() > 1
             && (closed.len() > 8
-                || closed.iter().map(|s| s.tiles[0].rgba.len()).sum::<usize>() > 128 * 1024 * 1024)
+                || closed
+                    .iter()
+                    .map(|s| s.tiles.first().map_or(0, |t| t.rgba.len()))
+                    .sum::<usize>()
+                    > 128 * 1024 * 1024)
         {
             closed.remove(0);
         }
@@ -162,6 +170,13 @@ fn begin(app: &AppHandle, id: u64, delay: bool) -> Result<(), String> {
     Ok(())
 }
 fn pin(app: &AppHandle, mut scene: Scene) -> Result<(), String> {
+    if scene.key.is_empty() {
+        scene.key = format!(
+            "{}-{}",
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
+            scene.id
+        );
+    }
     let label = format!("pin-{}", scene.id);
     let screens = platform::displays();
     if !screens
@@ -228,13 +243,14 @@ fn launch(app: &AppHandle, action: String) {
                 let saved = st.closed.lock().unwrap().pop();
                 if let Some(mut s) = saved {
                     s.id = id;
+                    s.restored = true;
                     let result = pin(&app, s.clone());
                     if result.is_err() {
                         st.remember(s);
                     }
                     result
                 } else {
-                    Err("还没有关闭过贴图".into())
+                    archive::restore(&app, id)
                 }
             }
             "rescue" => {
@@ -358,7 +374,11 @@ fn failed(window: View, app: AppHandle, id: u64, message: String) {
         return;
     }
     let _ = window.hide();
-    st.scenes.lock().unwrap().remove(window.label());
+    if let Some(s) = st.scenes.lock().unwrap().remove(window.label()) {
+        if s.restored {
+            archive::release(&s.key)
+        }
+    }
     if window.label().starts_with("pin-") {
         let _ = window.destroy();
     }
@@ -370,6 +390,7 @@ async fn dismiss(
     app: AppHandle,
     id: u64,
     model: Option<Value>,
+    card: Option<String>,
 ) -> Result<(), String> {
     let st = app.state::<Status>();
     st.check(&window, id)?;
@@ -394,8 +415,20 @@ async fn dismiss(
             .ok_or("expired")?;
         s.bounds = bounds;
         s.model = model;
-        st.remember(s);
+        if s.card.is_some() && card.is_some() {
+            s.card = card
+        }
         window.destroy().map_err(|e| e.to_string())?;
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = handle.state::<Status>();
+            let _guard = st.pin_io.lock().unwrap();
+            if archive::persist(&s, i64::MAX, true).is_err() {
+                st.remember(s);
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         let _ = app.emit_to("main", "pins", ());
     }
     Ok(())
@@ -408,10 +441,16 @@ fn pins(state: State<'_, Status>) -> Value {
         .unwrap()
         .values()
         .filter(|s| s.pin)
-        .map(|s| (s.id, s.tiles[0].width, s.tiles[0].height))
+        .map(|s| {
+            (
+                s.id,
+                s.tiles.first().map_or(0, |t| t.width),
+                s.tiles.first().map_or(0, |t| t.height),
+            )
+        })
         .collect();
     v.sort_unstable();
-    json!({"items":v,"closed":state.closed.lock().unwrap().len()})
+    json!({"items":v,"closed":state.closed.lock().unwrap().len()+archive::closed_count()})
 }
 #[tauri::command]
 fn manage_pin(app: AppHandle, id: u64, close: bool) {
@@ -447,8 +486,9 @@ fn pin_option(
                 .unwrap()
                 .get(window.label())
                 .ok_or("贴图已关闭")?
-                .tiles[0]
-                .bounds;
+                .tiles
+                .first()
+                .map_or(b, |t| t.bounds);
             let height = ((width as f64 * orig.h as f64 / orig.w.max(1) as f64).round() as i32)
                 .clamp(1, 16384);
             platform::place(
@@ -484,7 +524,7 @@ async fn publish(
     let png = png.to_vec();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Status>();
-        match packet.action.as_str() {
+        let result: Result<String, String> = match packet.action.as_str() {
             "copy" => {
                 let image = io::to_image(&png)?;
                 #[cfg(feature = "smoke")]
@@ -533,11 +573,59 @@ async fn publish(
                 }
                 Ok("已贴图".into())
             }
+            "record" if window.label().starts_with("pin-") => Ok("已贴图".into()),
             _ => Err("未知操作".into()),
+        };
+        if result.as_ref().is_ok_and(|msg| !msg.is_empty()) && packet.action != "pin" {
+            let kind = match packet.action.as_str() {
+                "quick" => "save",
+                "record" => "pin",
+                v => v,
+            };
+            archive::record(&app, kind, Some(&png), None);
         }
+        result
     })
     .await
     .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn record_card(window: View, app: AppHandle, id: u64, color: bool) -> Result<(), String> {
+    let state = app.state::<Status>();
+    state.check(&window, id)?;
+    let content = state
+        .scenes
+        .lock()
+        .unwrap()
+        .get(window.label())
+        .and_then(|s| s.card.clone())
+        .ok_or("不是文字贴图")?;
+    archive::record(
+        &app,
+        if color { "color" } else { "text" },
+        None,
+        Some(&content),
+    );
+    Ok(())
+}
+#[tauri::command]
+fn write_text(
+    window: View,
+    state: State<'_, Status>,
+    id: u64,
+    value: String,
+) -> Result<(), String> {
+    state.check(&window, id)?;
+    io::validate_text(&value)?;
+    let ticket = state.copy_seq.fetch_add(1, SeqCst) + 1;
+    let _serial = state.copy_lock.lock().unwrap();
+    state.check(&window, id)?;
+    if ticket != state.copy_seq.load(SeqCst) {
+        return Err("expired".into());
+    }
+    arboard::Clipboard::new()
+        .and_then(|mut c| c.set_text(value))
+        .map_err(|_| "暂时无法复制文字".into())
 }
 #[tauri::command]
 fn copy_color(
@@ -588,6 +676,10 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 pub fn run() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ocr-worker")) {
+        ocr::serve();
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main(app)
@@ -600,6 +692,9 @@ pub fn run() {
                 return smoke::start(app.handle()).map_err(Into::into);
             }
             settings::init(app.handle());
+            if let Err(e) = archive::init(app.handle()) {
+                app.state::<Status>().prefs.lock().unwrap().notices.push(e);
+            }
             tray(app.handle())?;
             overlay(app.handle(), "shot", false)?;
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
@@ -635,6 +730,15 @@ pub fn run() {
             pins,
             pin_option,
             publish,
+            ocr::recognize,
+            controls::snap_controls,
+            controls::accessibility,
+            archive::checkpoint,
+            archive::history_list,
+            archive::history_thumb,
+            archive::history_do,
+            write_text,
+            record_card,
             copy_color
         ])
         .run(tauri::generate_context!())

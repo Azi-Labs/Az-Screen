@@ -24,9 +24,25 @@ export function describe(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 export type Action = 'copy' | 'save' | 'quick' | 'pin'
-export async function output(
+export type Line = Rect & { text: string; confidence?: number }
+export function output(
   scene: Scene,
-  action: Action,
+  action: Action | 'record',
+  at: Rect,
+  canvas: HTMLCanvasElement,
+  model?: PinModel,
+) {
+  return packet(scene, action, at, canvas, model).then((body) => invoke<string>('publish', body))
+}
+export function recognize(scene: Scene, at: Rect, canvas: HTMLCanvasElement, record = false) {
+  return packet(scene, record ? 'record' : 'ocr', at, canvas).then((body) =>
+    invoke<Line[]>('recognize', body),
+  )
+}
+export const writeText = (id: number, value: string) => invoke('write_text', { id, value })
+async function packet(
+  scene: Scene,
+  action: Action | 'record' | 'ocr',
   at: Rect,
   canvas: HTMLCanvasElement,
   model?: PinModel,
@@ -43,7 +59,7 @@ export async function output(
   const len = new ArrayBuffer(4)
   new DataView(len).setUint32(0, meta.length, true)
   const body = await new Blob([len, meta, await png(canvas)]).arrayBuffer()
-  return invoke<string>('publish', new Uint8Array(body))
+  return new Uint8Array(body)
 }
 export const option = (kind: string, value: number, ax = 0.5, ay = 0.5) =>
   invoke('pin_option', { kind, value, ax, ay })
