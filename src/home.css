@@ -389,6 +389,29 @@ p,
   height: 52px;
   padding: 0 18px;
 }
+.pin-row > small {
+  background: var(--tint);
+  color: var(--brand);
+  padding: 3px 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.pin-row[data-hidden='true'] > b,
+.pin-row[data-hidden='true'] > small {
+  color: var(--muted);
+}
+.pin-row .link {
+  white-space: nowrap;
+}
+@media (max-width: 800px) {
+  .row.pin-row {
+    gap: 8px;
+    padding: 0 11px;
+  }
+  .pin-row .link svg {
+    display: none;
+  }
+}
 .row + .row {
   border-top: 1px solid var(--edge);
 }

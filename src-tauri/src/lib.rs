@@ -1,12 +1,13 @@
 #[cfg(windows)]
 pub fn probe() -> Result<usize, String> {
-    Ok(platform::grab()?.0.len())
+    Ok(platform::grab(None)?.0.len())
 }
 mod archive;
 mod controls;
 mod geometry;
 mod io;
 mod ocr;
+mod pinboard;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
@@ -14,6 +15,7 @@ mod platform;
 #[path = "macos.rs"]
 mod platform;
 mod recorder;
+mod refresh;
 mod scroll;
 mod settings;
 #[cfg(feature = "smoke")]
@@ -44,12 +46,14 @@ struct Status {
     scenes: Mutex<HashMap<String, Scene>>,
     closed: Mutex<Vec<Scene>>,
     pin_io: Mutex<()>,
+    board: Mutex<pinboard::Board>,
     seq: AtomicU64,
     active: AtomicU64,
     focus: AtomicUsize,
     prefs: Mutex<Settings>,
     changing: Mutex<()>,
     capture_lock: Mutex<()>,
+    preview: Mutex<Option<refresh::Preview>>,
     regions: Mutex<geometry::Regions>,
     scroll: Mutex<Option<scroll::Run>>,
     recording: Mutex<Option<recorder::Run>>,
@@ -195,6 +199,7 @@ fn begin(app: &AppHandle, id: u64, delay: bool, repeat: bool) -> Result<(), Stri
             wait = true;
         }
     }
+    refresh::reset(&st, &w)?;
     let previous = st.scenes.lock().unwrap().remove("shot");
     if let Some(scene) = previous {
         st.cameras.lock().unwrap().release(scene.id)
@@ -212,7 +217,7 @@ fn begin(app: &AppHandle, id: u64, delay: bool, repeat: bool) -> Result<(), Stri
     if st.active.load(SeqCst) != id {
         return Ok(());
     }
-    let mut scene = Scene::snapshot(id)?;
+    let mut scene = Scene::snapshot(id, None)?;
     st.regions.lock().unwrap().restore(&mut scene);
     scene.repeat = repeat;
     if st.active.load(SeqCst) != id {
@@ -233,15 +238,7 @@ fn pin(app: &AppHandle, mut scene: Scene) -> Result<(), String> {
         );
     }
     let label = format!("pin-{}", scene.id);
-    let screens = platform::displays();
-    if !screens
-        .iter()
-        .any(|s| s.intersection(scene.bounds).is_some())
-    {
-        if let Some(screen) = screens.first() {
-            scene.bounds = scene.bounds.fitted(*screen);
-        }
-    }
+    scene.bounds = pinboard::on_screen(scene.bounds, &platform::displays());
     let st = app.state::<Status>();
     let mut scenes = st.scenes.lock().unwrap();
     if scenes.values().filter(|s| s.pin).count() >= 24 {
@@ -253,34 +250,7 @@ fn pin(app: &AppHandle, mut scene: Scene) -> Result<(), String> {
         st.scenes.lock().unwrap().remove(&label);
         return Err(e.to_string());
     }
-    let _ = app.emit_to("main", "pins", ());
     Ok(())
-}
-fn reveal(app: &AppHandle, label: Option<&str>) {
-    let screens = platform::displays();
-    for (key, w) in app.webview_windows() {
-        if !key.starts_with("pin-") || label.is_some_and(|s| key != s) {
-            continue;
-        }
-        let _ = w.set_ignore_cursor_events(false);
-        let _ = app.emit_to(key.as_str(), "recover", ());
-        if let Ok(b) = platform::bounds(&w) {
-            if let Some(screen) = screens
-                .iter()
-                .max_by_key(|s| s.intersection(b).map_or(0, |r| r.w * r.h))
-            {
-                let visible = screen.intersection(b);
-                if !visible.is_some_and(|r| r.w >= b.w.min(90) && r.h >= b.h.min(48)) {
-                    let _ = platform::place(&w, b.fitted(*screen));
-                }
-            }
-        }
-        let _ = w.show();
-        let _ = w.set_always_on_top(true);
-        if label.is_some() {
-            let _ = w.set_focus();
-        }
-    }
 }
 fn launch(app: &AppHandle, action: String) {
     if recorder::route(app, &action) {
@@ -313,10 +283,7 @@ fn launch(app: &AppHandle, action: String) {
                     archive::restore(&app, id)
                 }
             }
-            "rescue" => {
-                reveal(&app, None);
-                Ok(())
-            }
+            "rescue" | "toggle-pins" => pinboard::toggle(&app, action == "rescue"),
             "record-pause" | "record-stop" => Err("请先框选区域，按 G 开始录屏".to_string()),
             "home" => {
                 show_main(&app);
@@ -348,17 +315,7 @@ async fn frame(
     id: u64,
     index: usize,
 ) -> Result<tauri::ipc::Response, String> {
-    state.check(&window, id)?;
-    let data = state
-        .scenes
-        .lock()
-        .unwrap()
-        .get(window.label())
-        .filter(|s| s.id == id)
-        .and_then(|s| s.tiles.get(index))
-        .ok_or("expired")?
-        .rgba
-        .clone();
+    let data = refresh::pixels(&state, &window, id, index)?;
     Ok(tauri::ipc::Response::new(data.as_ref().clone()))
 }
 #[tauri::command]
@@ -368,19 +325,9 @@ async fn shared_frame(
     id: u64,
     index: usize,
 ) -> Result<bool, String> {
-    state.check(&window, id)?;
+    let data = refresh::pixels(&state, &window, id, index)?;
     #[cfg(windows)]
     {
-        let data = state
-            .scenes
-            .lock()
-            .unwrap()
-            .get(window.label())
-            .filter(|s| s.id == id)
-            .and_then(|s| s.tiles.get(index))
-            .ok_or("expired")?
-            .rgba
-            .clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         window
             .with_webview(move |view| {
@@ -391,7 +338,7 @@ async fn shared_frame(
     }
     #[cfg(not(windows))]
     {
-        let _ = index;
+        let _ = data;
         Ok(false)
     }
 }
@@ -419,8 +366,10 @@ async fn present(window: View, state: State<'_, Status>, id: u64) -> Result<(), 
         }
         return Ok(());
     }
-    window.show().map_err(|e| e.to_string())?;
-    if !pin {
+    if pin {
+        pinboard::present(&window, &state, id)?;
+    } else {
+        window.show().map_err(|e| e.to_string())?;
         window.set_focus().map_err(|e| e.to_string())?;
     }
     if let Some(tx) = state.pending.lock().unwrap().remove(&id) {
@@ -429,7 +378,7 @@ async fn present(window: View, state: State<'_, Status>, id: u64) -> Result<(), 
     Ok(())
 }
 #[tauri::command]
-fn failed(window: View, app: AppHandle, id: u64, message: String) {
+async fn failed(window: View, app: AppHandle, id: u64, message: String) {
     let st = app.state::<Status>();
     if st.check(&window, id).is_err() {
         return;
@@ -444,6 +393,7 @@ fn failed(window: View, app: AppHandle, id: u64, message: String) {
         }
     }
     if window.label().starts_with("pin-") {
+        pinboard::forget(&app, id);
         let _ = window.destroy();
     }
     notice(&app, &message);
@@ -484,7 +434,14 @@ async fn dismiss(
         if s.card.is_some() && card.is_some() {
             s.card = card
         }
-        window.destroy().map_err(|e| e.to_string())?;
+        if let Err(e) = window.destroy() {
+            st.scenes
+                .lock()
+                .unwrap()
+                .insert(window.label().to_string(), s);
+            return Err(e.to_string());
+        }
+        pinboard::forget(&app, id);
         let handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let st = handle.state::<Status>();
@@ -498,77 +455,6 @@ async fn dismiss(
         let _ = app.emit_to("main", "pins", ());
     }
     Ok(())
-}
-#[tauri::command]
-fn pins(state: State<'_, Status>) -> Value {
-    let mut v: Vec<_> = state
-        .scenes
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|s| s.pin)
-        .map(|s| {
-            (
-                s.id,
-                s.tiles.first().map_or(0, |t| t.width),
-                s.tiles.first().map_or(0, |t| t.height),
-            )
-        })
-        .collect();
-    v.sort_unstable();
-    json!({"items":v,"closed":state.closed.lock().unwrap().len()+archive::closed_count()})
-}
-#[tauri::command]
-fn manage_pin(app: AppHandle, id: u64, close: bool) {
-    let label = format!("pin-{id}");
-    if close {
-        let _ = app.emit_to(label, "close-pin", ());
-    } else {
-        reveal(&app, Some(&label));
-    }
-}
-#[tauri::command]
-fn pin_option(
-    window: View,
-    state: State<'_, Status>,
-    kind: String,
-    value: f64,
-    ax: f64,
-    ay: f64,
-) -> Result<(), String> {
-    if !window.label().starts_with("pin-") {
-        return Err("不是贴图窗口".into());
-    }
-    match kind.as_str() {
-        "pass" => window
-            .set_ignore_cursor_events(value > 0.)
-            .map_err(|e| e.to_string()),
-        "resize" => {
-            let b = platform::bounds(&window)?;
-            let width = value.round().clamp(24., 16384.) as i32;
-            let orig = state
-                .scenes
-                .lock()
-                .unwrap()
-                .get(window.label())
-                .ok_or("贴图已关闭")?
-                .tiles
-                .first()
-                .map_or(b, |t| t.bounds);
-            let height = ((width as f64 * orig.h as f64 / orig.w.max(1) as f64).round() as i32)
-                .clamp(1, 16384);
-            platform::place(
-                &window,
-                Rect {
-                    x: b.x + ((b.w - width) as f64 * ax.clamp(0., 1.)).round() as i32,
-                    y: b.y + ((b.h - height) as f64 * ay.clamp(0., 1.)).round() as i32,
-                    w: width,
-                    h: height,
-                },
-            )
-        }
-        _ => Err("贴图操作无效".into()),
-    }
 }
 #[tauri::command]
 async fn publish(
@@ -636,6 +522,7 @@ async fn publish(
                 if let Err(e) = result {
                     let label = format!("pin-{id}");
                     state.scenes.lock().unwrap().remove(&label);
+                    pinboard::forget(&app, id);
                     if let Some(w) = app.get_webview_window(&label) {
                         let _ = w.destroy();
                     }
@@ -760,6 +647,7 @@ fn sync_record_menu(app: &AppHandle, phase: &str) {
 fn tray(app: &AppHandle) -> tauri::Result<()> {
     let pause = MenuItem::with_id(app, "record-pause", "暂停录屏", false, None::<&str>)?;
     let stop = MenuItem::with_id(app, "record-stop", "停止录屏", false, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle-pins", "隐藏所有贴图", false, None::<&str>)?;
     let menu = MenuBuilder::new(app)
         .text("capture", "截图")
         .text("repeat", "重截上次区域")
@@ -769,11 +657,13 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
         .text("paste", "从剪贴板贴图")
         .separator()
         .text("restore", "恢复最近关闭的贴图")
+        .item(&toggle)
         .text("rescue", "找回所有贴图并解除穿透")
         .separator()
         .text("home", "打开 Az-Screen")
         .text("quit", "退出")
         .build()?;
+    app.manage(pinboard::Menu(toggle));
     app.manage(RecordingMenu {
         pause,
         stop,
@@ -847,12 +737,13 @@ pub fn run() {
             scene,
             frame,
             shared_frame,
+            refresh::refresh_shot,
             present,
             dismiss,
             failed,
-            manage_pin,
-            pins,
-            pin_option,
+            pinboard::manage_pin,
+            pinboard::pins,
+            pinboard::pin_option,
             publish,
             ocr::recognize,
             recorder::stage::recording_stage,

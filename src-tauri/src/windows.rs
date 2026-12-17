@@ -42,8 +42,17 @@ pub fn cursor() -> [i32; 2] {
     }
     [p.x, p.y]
 }
+struct Candidates {
+    excluded: HWND,
+    windows: Vec<Rect>,
+}
 unsafe extern "system" fn enum_window(hwnd: HWND, p: LPARAM) -> i32 {
-    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || hwnd == GetShellWindow() {
+    let list = &mut *(p as *mut Candidates);
+    if hwnd == list.excluded
+        || IsWindowVisible(hwnd) == 0
+        || IsIconic(hwnd) != 0
+        || hwnd == GetShellWindow()
+    {
         return 1;
     }
     let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -73,7 +82,7 @@ unsafe extern "system" fn enum_window(hwnd: HWND, p: LPARAM) -> i32 {
     }
     let b = rect(r);
     if b.w >= 28 && b.h >= 24 {
-        (*(p as *mut Vec<Rect>)).push(b)
+        list.windows.push(b)
     }
     1
 }
@@ -172,11 +181,41 @@ fn desktop(b: Rect, monitors: &[Rect]) -> Result<Tile, String> {
     }
     Tile::new(b, b.w as usize, b.h as usize, bytes)
 }
-pub fn grab() -> Result<crate::geometry::Capture, String> {
+// Keep the focused WebView alive for F5 key-up. An empty region exposes
+// the desktop to the compositor, without sending key repeats to the app below.
+pub fn peek(w: &crate::View, active: bool) -> Result<(), String> {
+    let hwnd = w.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+    let b = if active { Rect::default() } else { bounds(w)? };
+    unsafe {
+        let region = CreateRectRgn(0, 0, b.w, b.h);
+        if region.is_null() {
+            return Err("无法调整截图层".into());
+        }
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            DeleteObject(region);
+            return Err("无法调整截图层".into());
+        }
+        // Clearing an empty region directly can leave WebView2 with a
+        // NULLREGION. Expand it first, then remove the explicit size limit.
+        if !active {
+            reset_scroll(w, b)?;
+        }
+        DwmFlush();
+    }
+    Ok(())
+}
+pub fn grab(exclude: Option<&crate::View>) -> Result<crate::geometry::Capture, String> {
+    let excluded = match exclude {
+        Some(w) => w.hwnd().map_err(|e| e.to_string())?.0 as HWND,
+        None => null_mut(),
+    };
     for _ in 0..2 {
         let screens = displays();
         let b = envelope(&screens)?;
-        let mut candidates: Vec<Rect> = Vec::new();
+        let mut candidates = Candidates {
+            excluded,
+            windows: Vec::new(),
+        };
         unsafe {
             EnumWindows(Some(enum_window), &mut candidates as *mut _ as isize);
         }
@@ -185,6 +224,7 @@ pub fn grab() -> Result<crate::geometry::Capture, String> {
             return Ok((
                 screens,
                 candidates
+                    .windows
                     .into_iter()
                     .filter_map(|w| w.intersection(b))
                     .collect(),

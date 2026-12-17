@@ -78,6 +78,7 @@ export function unpackPin({ objects, frames, cursor, ...view }: PinState): PinMo
 }
 export type Settings = {
   keys: string[]
+  toggle_pins?: string
   folder: string
   theme: string
   snap: boolean

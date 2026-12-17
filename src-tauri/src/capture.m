@@ -43,6 +43,12 @@ void az_restore(uintptr_t pid) {
         }
     });
 }
+void az_peek(void *handle, bool active) {
+    main_sync(^{
+        NSWindow *window=(__bridge NSWindow *)handle;
+        window.alphaValue=active ? 0.0 : 1.0;
+    });
+}
 Bounds az_position(void *handle, Bounds input, bool set) {
     __block Bounds result;
     main_sync(^{

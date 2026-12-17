@@ -6,6 +6,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 #[serde(default)]
 pub struct Settings {
     pub keys: [String; 3],
+    pub toggle_pins: String,
     pub folder: String,
     pub theme: String,
     pub snap: bool,
@@ -14,12 +15,21 @@ pub struct Settings {
     pub history: crate::archive::Policy,
     pub tools: Vec<String>,
     #[serde(skip)]
-    requested: [String; 3],
+    requested: [String; 4],
     #[serde(skip_deserializing)]
     pub notices: Vec<String>,
 }
-const ACTIONS: [&str; 3] = ["capture", "paste", "restore"];
-const TITLES: [&str; 3] = ["截图", "贴图", "恢复贴图"];
+const ACTIONS: [&str; 4] = ["capture", "paste", "restore", "toggle-pins"];
+const TITLES: [&str; 4] = ["截图", "贴图", "恢复贴图", "隐藏或显示贴图"];
+impl Settings {
+    fn for_disk(&self) -> Self {
+        let mut disk = self.clone();
+        disk.keys.clone_from_slice(&self.requested[..3]);
+        disk.toggle_pins = self.requested[3].clone();
+        disk.notices.clear();
+        disk
+    }
+}
 fn register(app: &AppHandle, key: Shortcut, index: usize) -> Result<(), String> {
     app.global_shortcut()
         .on_shortcut(key, move |app, _, event| {
@@ -79,6 +89,22 @@ pub fn init(app: &AppHandle) {
         }
         *entry = actual;
     }
+    // Keep the three original bindings and file format. Never claim an
+    // extra global shortcut without the user's explicit choice.
+    prefs.requested[3] = prefs.toggle_pins.clone();
+    if !prefs.toggle_pins.is_empty()
+        && !prefs.toggle_pins.parse::<Shortcut>().is_ok_and(|key| {
+            !key.mods.is_empty()
+                && !app.global_shortcut().is_registered(key)
+                && register(app, key, 3).is_ok()
+        })
+    {
+        prefs.notices.push(format!(
+            "{}快捷键 {} 不可用，请重新设置",
+            TITLES[3], prefs.toggle_pins
+        ));
+        prefs.toggle_pins.clear();
+    }
     *app.state::<Status>().prefs.lock().unwrap() = prefs;
 }
 #[tauri::command]
@@ -112,7 +138,8 @@ fn apply(app: &AppHandle, change: &str, value: String, index: usize) -> Result<S
     let _guard = st.changing.lock().unwrap();
     let path = io::settings_path(app)?;
     let mut updated = st.prefs.lock().unwrap().clone();
-    let mut swap = None;
+    let mut installed = None;
+    let mut retire = None;
     match change {
         "directory" => updated.folder = prefs.folder,
         "snap" => updated.snap = value == "true",
@@ -154,24 +181,33 @@ fn apply(app: &AppHandle, change: &str, value: String, index: usize) -> Result<S
             updated.tools = tools;
         }
         "theme" if ["dark", "light", "system"].contains(&value.as_str()) => updated.theme = value,
-        "key" if index < 3 => {
-            let key = value
-                .parse::<Shortcut>()
-                .map_err(|_| "不支持这个按键组合")?;
-            if key.mods.is_empty() {
-                return Err("全局快捷键需要包含修饰键".into());
+        "key" if index < ACTIONS.len() => {
+            let entry = if index == 3 {
+                &mut updated.toggle_pins
+            } else {
+                &mut updated.keys[index]
+            };
+            let previous = entry.parse::<Shortcut>().ok();
+            if index != 3 || !value.is_empty() {
+                let key = value
+                    .parse::<Shortcut>()
+                    .map_err(|_| "不支持这个按键组合")?;
+                if key.mods.is_empty() {
+                    return Err("全局快捷键需要包含修饰键".into());
+                }
+                if previous != Some(key) {
+                    if app.global_shortcut().is_registered(key) {
+                        return Err("这个快捷键已分配给其他操作".into());
+                    }
+                    register(app, key, index)?;
+                    installed = Some(key);
+                    retire = previous;
+                }
+            } else {
+                retire = previous;
             }
-            let previous = updated.keys[index].parse::<Shortcut>().ok();
-            if previous == Some(key) {
-                return Ok(updated);
-            }
-            if app.global_shortcut().is_registered(key) {
-                return Err("这个快捷键已分配给其他操作".into());
-            }
-            register(app, key, index)?;
-            swap = Some((key, previous));
-            updated.keys[index] = value;
-            updated.requested[index] = updated.keys[index].clone();
+            *entry = value;
+            updated.requested[index] = entry.clone();
             updated
                 .notices
                 .retain(|msg| !msg.starts_with(TITLES[index]));
@@ -179,16 +215,14 @@ fn apply(app: &AppHandle, change: &str, value: String, index: usize) -> Result<S
         _ => return Err("设置项无效".into()),
     }
     // Runtime fallbacks must not replace the user's preferred shortcuts on disk.
-    let mut disk = updated.clone();
-    disk.keys = updated.requested.clone();
-    disk.notices.clear();
+    let disk = updated.for_disk();
     if let Err(e) = io::atomic(&path, &serde_json::to_vec_pretty(&disk).unwrap(), true) {
-        if let Some((new, _)) = swap {
+        if let Some(new) = installed {
             let _ = app.global_shortcut().unregister(new);
         }
         return Err(e.to_string());
     }
-    if let Some((_, Some(old))) = swap {
+    if let Some(old) = retire {
         let _ = app.global_shortcut().unregister(old);
     }
     *st.prefs.lock().unwrap() = updated.clone();
@@ -205,6 +239,23 @@ fn apply(app: &AppHandle, change: &str, value: String, index: usize) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_toggle_keeps_legacy_shortcuts_and_preferences() {
+        let mut prefs: Settings = serde_json::from_str(
+            r#"{"keys":["Alt+A","Ctrl+2","Ctrl+3"],"theme":"dark","window_only":true}"#,
+        )
+        .unwrap();
+        assert!(prefs.toggle_pins.is_empty());
+        prefs.requested[..3].clone_from_slice(&prefs.keys);
+        prefs.requested[3] = "Ctrl+Alt+H".into();
+        prefs.keys[0] = "Ctrl+Alt+1".into();
+        let disk: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&prefs.for_disk()).unwrap()).unwrap();
+        assert_eq!(disk.keys, ["Alt+A", "Ctrl+2", "Ctrl+3"]);
+        assert_eq!(disk.toggle_pins, "Ctrl+Alt+H");
+        assert_eq!(disk.theme, "dark");
+        assert!(disk.window_only);
+    }
     #[test]
     fn key_variations() {
         for digit in 1..=3 {

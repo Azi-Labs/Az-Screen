@@ -1,4 +1,5 @@
 import type { LongImage } from './longImage'
+import { readTile } from './frames'
 import { invoke } from '@tauri-apps/api/core'
 import { packPin, scaleFor } from './model'
 import {
@@ -24,7 +25,17 @@ import {
 } from './model'
 import type { History, Mark, PinModel, Point, Rect, Scene, Settings, Style, Tool } from './model'
 import { baseImage, paint, pixel, textRect, type Raster } from './render'
-import { describe, option, output, reserveCopy, win, type Action, type Line } from './bridge'
+import {
+  describe,
+  managePin,
+  nudgePin,
+  option,
+  output,
+  reserveCopy,
+  win,
+  type Action,
+  type Line,
+} from './bridge'
 export const colors = [
   '#ff454e',
   '#ff9f1a',
@@ -99,6 +110,74 @@ export class Session {
     if (recording) this.recording = true
     else this.scrolling = true
     this.render()
+  }
+  endRefresh?: (capture: boolean) => void
+  async refresh(hold = false) {
+    if (
+      this.pin ||
+      this.long ||
+      this.scrolling ||
+      this.recording ||
+      this.busy ||
+      this.closing ||
+      this.gesture ||
+      this.typing ||
+      this.reading
+    )
+      return
+    const { id, regions } = this.scene
+    const request = (phase: 'peek' | 'read' | 'apply' | 'cancel') =>
+      invoke<Scene | null>('refresh_shot', { id, phase })
+    // Listen before the first IPC round trip: a tap can end while the native
+    // compositor is still removing the overlay.
+    const released = hold
+      ? new Promise<boolean>((done) => {
+          this.endRefresh = done
+        })
+      : true
+    const timer = hold ? window.setTimeout(() => this.endRefresh?.(false), 15000) : undefined
+    this.busy = true
+    this.panel = false
+    this.stopProbe()
+    this.draggingSpace = this.bypass = false
+    this.render()
+    let preview = false
+    try {
+      await request('peek')
+      preview = true
+      if (!(await released)) return
+      this.endRefresh = undefined
+      const scene = await request('read')
+      if (!scene || !scene.tiles.length) throw Error('没有可用画面')
+      const rasters: Raster[] = []
+      for (let i = 0; i < scene.tiles.length; i++) rasters.push(await readTile(scene, i))
+      await request('apply')
+      preview = false
+      this.scene = { ...scene, id, regions }
+      this.rasters = rasters
+      this.base = this.cache = this.initialRead = undefined
+      this.candidates.clear()
+      this.point = { x: scene.cursor[0], y: scene.cursor[1] }
+      this.probe()
+      this.tip('截图已刷新')
+    } catch (e) {
+      if (describe(e) !== 'expired') this.tip('刷新失败 · ' + describe(e))
+    } finally {
+      clearTimeout(timer)
+      this.endRefresh = undefined
+      if (preview) {
+        try {
+          await request('cancel')
+        } catch (e) {
+          if (describe(e) !== 'expired') {
+            void invoke('failed', { id, message: describe(e) })
+            this.release()
+          }
+        }
+      }
+      this.busy = false
+      this.render()
+    }
   }
   dismissEditor() {
     if (this.busy) return
@@ -557,6 +636,12 @@ export class Session {
 
   down(e: React.PointerEvent<HTMLElement>) {
     if (this.busy || this.closing || this.gesture) return
+    if (e.button === 1 && this.pin && !this.edit && !this.reading) {
+      e.preventDefault()
+      this.menu = undefined
+      this.scale(1)
+      return
+    }
     if (e.button === 2) {
       if (this.pin) {
         if (e.shiftKey) {
@@ -745,6 +830,7 @@ export class Session {
   }
   double(e: React.MouseEvent) {
     if (this.busy || this.typing) return
+    if (this.pin && !this.edit && e.shiftKey) return this.toggleCompact()
     const m = this.find(this.locate(e))
     if (m?.kind === 'text') {
       this.edit = true
@@ -814,10 +900,14 @@ export class Session {
     } else if (this.compact) this.toggleCompact()
     this.render()
   }
+  hide() {
+    this.menu = undefined
+    this.render()
+    void managePin(this.scene.id, 'hide').catch(this.tip)
+  }
   async through() {
     try {
       await option('pass', 1)
-      this.pass = true
       this.menu = undefined
       this.tip('已穿透 · 从托盘找回贴图')
     } catch (e) {
@@ -826,7 +916,7 @@ export class Session {
   }
   wheel = (e: WheelEvent) => {
     if (this.scrolling || this.recording) return
-    if (e.target instanceof Element && e.target.closest('.readbar')) return
+    if (e.target instanceof Element && e.target.closest('.readbar, .pin-menu')) return
     e.preventDefault()
     if (this.busy || this.gesture || this.typing || this.long?.confirm) return
     if (this.long) {
@@ -851,7 +941,10 @@ export class Session {
     } else if (this.edit && !this.reading && this.activeTool !== 'select')
       this.change({ size: clamp(this.style.size + d, 1, 28) }, true)
     else if (this.pin)
-      this.scale(this.zoom * (d > 0 ? 1.1 : 1 / 1.1), { x: e.clientX, y: e.clientY })
+      this.scale(Math.round(this.zoom * 100 + d * (e.altKey ? 1 : 10)) / 100, {
+        x: e.clientX,
+        y: e.clientY,
+      })
   }
   key = (e: KeyboardEvent) => {
     if (this.scrolling || this.recording) return
@@ -872,6 +965,17 @@ export class Session {
     const k = e.key.toLowerCase(),
       mod = e.ctrlKey || e.metaKey
     if (this.reading) return
+    if (this.endRefresh) {
+      if (k === 'f5' && e.type === 'keyup') this.endRefresh(true)
+      else if (k === 'escape') this.endRefresh(false)
+      e.preventDefault()
+      return
+    }
+    if (k === 'f5' && !mod && !e.altKey && !e.shiftKey && !this.pin && !this.long) {
+      if (e.type === 'keydown' && !e.repeat) void this.refresh(true)
+      e.preventDefault()
+      return
+    }
     if (k === 'alt' && !this.pin) {
       this.bypass = e.type === 'keydown'
       if (!this.region) this.probe()
@@ -893,6 +997,17 @@ export class Session {
       return
     }
     if (this.gesture) return
+    if (this.pin && !this.edit && !mod && !e.altKey) {
+      if (k.startsWith('arrow')) {
+        e.preventDefault()
+        return nudgePin(e, this.tip)
+      }
+      if ((k === 'b' && !e.shiftKey) || k === 'r') {
+        e.preventDefault()
+        if (!e.repeat) k === 'b' ? this.hide() : this.toggleCompact()
+        return
+      }
+    }
     if (this.long && (k === 'pageup' || k === 'pagedown')) {
       const d = k === 'pageup' ? -1 : 1
       if (this.long.parts > 1) void this.page(this.long.page + d)
@@ -959,7 +1074,6 @@ export class Session {
       if (!this.region) this.probe()
       this.render()
     } else if (this.pin && (k === 'e' || (mod && k === 't'))) this.toggleEdit()
-    else if (this.pin && !this.edit && k === 'r') this.toggleCompact()
     else if (this.pin && k === '0') this.scale(1)
     else if (this.region && !mod && bindings[k]) {
       this.edit = true

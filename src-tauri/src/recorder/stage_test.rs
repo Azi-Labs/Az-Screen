@@ -84,10 +84,123 @@ fn probe(app: &AppHandle) -> Result<()> {
             .build()
             .map_err(|e| e.to_string())
     };
-    let sheet = make("sheet", "sheet.html")?;
+    let hits = |view: &View| {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT},
+        };
+        let pt = POINT {
+            x: area.x + 66,
+            y: area.y + 112,
+        };
+        unsafe {
+            std::ptr::eq(
+                GetAncestor(WindowFromPoint(pt), GA_ROOT),
+                view.hwnd().unwrap().0,
+            )
+        }
+    };
+    let sheet = make("pin-61", "sheet.html")?;
     let dock = make("shot", "dock.html")?;
     platform::place(&sheet, area)?;
-    sheet.show().map_err(|e| e.to_string())?;
+    {
+        use crate::{pinboard, Scene};
+        use tauri::async_runtime::block_on;
+        app.manage(pinboard::Menu(item("toggle-pins")?));
+        st.scenes
+            .lock()
+            .unwrap()
+            .insert("pin-61".into(), Scene::card(61, area, "test".into()));
+        pinboard::present(&sheet, &st, 61)?;
+        let option = |kind: &str, value, dx, dy| {
+            block_on(pinboard::pin_option(
+                sheet.clone(),
+                app.state::<Status>(),
+                kind.into(),
+                value,
+                dx,
+                dy,
+            ))
+        };
+        let verify_pin = |label: &str, visible: bool, interactive: bool| -> Result<()> {
+            let start = Instant::now();
+            loop {
+                if app.state::<pinboard::Menu>().0.text().ok().as_deref() == Some(label)
+                    && sheet.is_visible().ok() == Some(visible)
+                    && hits(&sheet) == interactive
+                {
+                    return Ok(());
+                }
+                if start.elapsed() > Duration::from_secs(2) {
+                    return Err(format!(
+                        "Unexpected pin: {label} / {visible} / {interactive}"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        verify_pin("隐藏所有贴图", true, true)?;
+        option("nudge", 0., -10., 1.)?;
+        if platform::bounds(&sheet)?
+            != (Rect {
+                x: area.x - 10,
+                y: area.y + 1,
+                ..area
+            })
+        {
+            return Err("pin nudge".into());
+        }
+        option("nudge", 0., 10., -1.)?;
+        block_on(pinboard::manage_pin(app.clone(), 61, "hide".into()))?;
+        verify_pin("显示所有贴图", false, false)?;
+        pinboard::toggle(app, false)?;
+        verify_pin("隐藏所有贴图", true, true)?;
+        option("pass", 1., 0., 0.)?;
+        verify_pin("隐藏所有贴图", true, false)?;
+        pinboard::toggle(app, false)?;
+        verify_pin("恢复刚隐藏的贴图", false, false)?;
+        pinboard::toggle(app, false)?;
+        verify_pin("隐藏所有贴图", true, false)?;
+        pinboard::toggle(app, true)?;
+        verify_pin("隐藏所有贴图", true, true)?;
+        pinboard::forget(app, 61);
+        st.scenes.lock().unwrap().remove("pin-61");
+        eprintln!("native pin: nudge, individual hide, group restore, passthrough, rescue");
+    }
+    // F5 must reveal the window behind without destroying the webview.
+    platform::place(&dock, area)?;
+    dock.show().map_err(|e| e.to_string())?;
+    {
+        let mut source = platform::RecordSource::new(area, 24, false, false)?;
+        let mut verify = |preview: bool| -> Result<()> {
+            let start = Instant::now();
+            loop {
+                let top = if preview { &sheet } else { &dock };
+                if hits(top) && platform::bounds(top)? == area {
+                    let (w, _, pixels) = source.frame()?;
+                    let n = 4 * (w * 112 + 66);
+                    let p = &pixels[n..n + 3];
+                    let blue = p[0] > 140 && p[1] < 115 && p[2] < 60;
+                    let yellow = p[0] < 60 && p[1] > 210 && p[2] > 210;
+                    if if preview { blue } else { yellow } {
+                        return Ok(());
+                    }
+                }
+                if start.elapsed() > Duration::from_secs(2) {
+                    return Err(format!("refresh hit or color mismatch, preview={preview}"));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        verify(false)?;
+        for _ in 0..3 {
+            platform::peek(&dock, true)?;
+            verify(true)?;
+            platform::peek(&dock, false)?;
+            verify(false)?;
+        }
+        eprintln!("native refresh: 3 preview/restore cycles, both pixels and hit testing");
+    }
     let toolbar = Rect {
         x: area.x,
         y: area.y,
@@ -132,22 +245,7 @@ fn probe(app: &AppHandle) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(25))
     }
-    let hits = |view: &View| {
-        use windows_sys::Win32::{
-            Foundation::POINT,
-            UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT},
-        };
-        let pt = POINT {
-            x: area.x + 66,
-            y: area.y + 112,
-        };
-        unsafe {
-            std::ptr::eq(
-                GetAncestor(WindowFromPoint(pt), GA_ROOT),
-                view.hwnd().unwrap().0,
-            )
-        }
-    };
+
     let initial = hits(&sheet);
     board.live.lock().unwrap().info.phase = "recording";
     let command = |kind: &str| {
@@ -194,6 +292,10 @@ fn probe(app: &AppHandle) -> Result<()> {
     thread::sleep(Duration::from_millis(180));
     let restored = hits(&sheet);
     eprintln!("pointer passthrough={initial} drawing={writing} restored={restored}");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    tauri::Listener::once(app, "ink-idle-2", move |_| {
+        let _ = tx.try_send(());
+    });
     let mut slot = st.recording.lock().unwrap();
     let run = slot.as_mut().unwrap();
     run.stage.close(&dock, 2);
@@ -233,6 +335,16 @@ fn probe(app: &AppHandle) -> Result<()> {
     }));
     drop(slot);
     command("keep")?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "no stage shutdown acknowledgment")?;
+    let start = Instant::now();
+    while app.get_webview_window("ink-2").is_some() {
+        if start.elapsed() > Duration::from_secs(2) {
+            return Err("retired stage still present".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!("native stage: stopped frame requests and retired the window");
     verify_menu(("暂停录屏", false, "停止录屏", false))?;
     if st.recording.lock().unwrap().is_some()
         || drafts::list(base.path())?.len() != 1

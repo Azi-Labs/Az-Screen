@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { Check, Copy, GripHorizontal, PencilLine, X } from 'lucide-react'
+import { Check, Copy, EyeOff, GripHorizontal, PencilLine, X } from 'lucide-react'
 import { clamp, type Scene } from './model'
 import { colorValue } from './recognition'
-import { describe, mac, option, useEvent, win, writeText } from './bridge'
+import { describe, mac, managePin, nudgePin, option, useEvent, win, writeText } from './bridge'
 
 export function Card({ scene }: { scene: Scene }) {
   const { id } = scene
@@ -32,6 +32,12 @@ export function Card({ scene }: { scene: Scene }) {
           revision: ++revision.current,
         }).catch(tip)
     }, 200)
+  }
+  function hide() {
+    void managePin(id, 'hide').catch(tip)
+  }
+  function resetSize() {
+    void option('resize', 360).catch(tip)
   }
   function close() {
     if (closing.current) return
@@ -85,7 +91,10 @@ export function Card({ scene }: { scene: Scene }) {
       } else if (mod && k === 'c')
         void copy(window.getSelection()?.toString() || color?.hex || value)
       else if (!mod && k === 'e') edit(value)
-      else if (k === '0') void option('resize', 360).catch(tip)
+      else if (!mod && !e.altKey && !e.shiftKey && k === 'b') {
+        if (!e.repeat) hide()
+      } else if (!mod && !e.altKey && k.startsWith('arrow')) nudgePin(e, tip)
+      else if (k === '0') resetSize()
       else return
       e.preventDefault()
     }
@@ -114,7 +123,16 @@ export function Card({ scene }: { scene: Scene }) {
     if (e.button === 0) void win.startDragging().catch(tip)
   }
   return (
-    <div className="editor pinned card" style={{ opacity }}>
+    <div
+      className="editor pinned card"
+      style={{ opacity }}
+      onPointerDown={(e) => {
+        if (draft === undefined && e.button === 1 && !(e.target as Element).closest('button')) {
+          e.preventDefault()
+          resetSize()
+        }
+      }}
+    >
       <div className="cardbar">
         <div onPointerDown={drag}>
           <GripHorizontal />
@@ -127,6 +145,9 @@ export function Card({ scene }: { scene: Scene }) {
             </button>
             <button title="复制" onClick={() => copy(color?.hex ?? value)}>
               <Copy />
+            </button>
+            <button title="隐藏贴图  B" onClick={hide}>
+              <EyeOff />
             </button>
           </>
         ) : (

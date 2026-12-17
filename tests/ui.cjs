@@ -55,10 +55,11 @@ function mock({ label, scene, base }) {
       if (key === 'settings') return prefs
       if (key === 'configure') {
         if (p.change === 'theme') prefs.theme = p.value
-        if (p.change === 'key') prefs.keys[p.index] = p.value
+        if (p.change === 'key' && p.index === 3) prefs.toggle_pins = p.value
+        else if (p.change === 'key') prefs.keys[p.index] = p.value
         return { ...prefs }
       }
-      if (key === 'pins') return { items: [], closed: 1 }
+      if (key === 'pins') return window.pinList?.() ?? { items: [], closed: 1 }
       if (key.startsWith('recording_')) return window.recMock(key, p)
       if (key.startsWith('scroll_')) return window.scrollMock(key, p)
       if (key === 'frame') {
@@ -92,6 +93,11 @@ function mock({ label, scene, base }) {
             ctx.fillStyle = '#738aff'
             ctx.fillRect(526, 272 + 64 * i, [146, 280, 226, 74][i], 14)
           }
+        }
+        if (p.id !== scene.id && window.refreshColor) {
+          if (p.index === window.failTile) throw '屏幕读取失败'
+          ctx.fillStyle = window.refreshColor
+          ctx.fillRect(0, 0, w, h)
         }
         return ctx.getImageData(0, 0, w, h).data.buffer
       }
@@ -133,6 +139,12 @@ function mock({ label, scene, base }) {
         return 'ok'
       }
       seen.push({ key, p })
+      if (key === 'refresh_shot') {
+        if (p.phase === 'peek') await new Promise((done) => setTimeout(done, 45))
+        if (p.phase === 'read') return { ...scene, id: scene.id + 1000 }
+        return null
+      }
+      if (key === 'pin_option' && p.kind === 'pass') window.emit('pin-pass', !!p.value)
       if (key === 'snap_controls') {
         if (window.snapDelay) await new Promise((done) => setTimeout(done, window.snapDelay))
         return window.levels || []
@@ -232,6 +244,7 @@ async function run() {
       displays: [r],
       cursor: [-280, 55],
     }
+    await require('./desktop-ui.cjs')({ page, scene, shot, drag, event, button })
     const p = await page('shot', 1100, 720, scene)
     await event(p, 'present')
     await shot(p, 'snap')

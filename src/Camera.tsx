@@ -253,13 +253,14 @@ type CameraProps = {
   id: number
   edit?: Cameras
   ready?: (index: number) => void
+  read?: (index: number) => Promise<ArrayBuffer>
   lost: (index: number, reason: string) => void
 }
-export function CameraImage({ lens, index, area, id, edit, ready, lost }: CameraProps) {
+export function CameraImage({ lens, index, area, id, edit, ready, read, lost }: CameraProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const offset = useRef<Point>()
-  const handlers = useRef({ ready, lost })
-  handlers.current = { ready, lost }
+  const handlers = useRef({ ready, read, lost })
+  handlers.current = { ready, read, lost }
   const box = lensBox(area, lens)
   useEffect(() => {
     const ctx = canvas.current!.getContext('2d', { alpha: false })!
@@ -269,7 +270,8 @@ export function CameraImage({ lens, index, area, id, edit, ready, lost }: Camera
     async function frame() {
       const started = performance.now()
       try {
-        const pixels = await invoke<ArrayBuffer>('recording_lens', { id, index })
+        const pixels = await (handlers.current.read?.(index) ??
+          invoke<ArrayBuffer>('recording_lens', { id, index }))
         if (disposed) return
         const image = new ImageData(new Uint8ClampedArray(pixels), 640, 360)
         ctx.putImageData(image, 0, 0)

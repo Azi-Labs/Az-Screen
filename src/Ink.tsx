@@ -85,7 +85,19 @@ type StageData = { lenses: Lens[]; brush: Brush | null }
 type InkCommand = { brush: Brush | null; action: InkAction }
 export function InkStage() {
   const token = Number(win.label.slice(4))
-  const call = (kind: string) => invoke<StageData>('recording_stage', { token, kind })
+  const pending = useRef(new Set<Promise<unknown>>()).current
+  const stopping = useRef(false)
+  async function send<T>(command: string, args: Record<string, unknown>) {
+    if (stopping.current) throw Error('expired')
+    const job = invoke<T>(command, args)
+    pending.add(job)
+    try {
+      return await job
+    } finally {
+      pending.delete(job)
+    }
+  }
+  const call = (kind: string) => send<StageData>('recording_stage', { token, kind })
   const [config, configure] = useState<StageData>()
   const [area, resize] = useState({ x: 0, y: 0, w: innerWidth, h: innerHeight })
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -122,6 +134,16 @@ export function InkStage() {
     configure((o) => o && { ...o, brush: null })
     void call('leave').catch(lost)
   }
+  useEvent<number>('ink-stop', (owner) => {
+    if (token !== owner || stopping.current) return
+    stopping.current = true
+    activeBrush.current = null
+    configure(undefined)
+    cancelAnimationFrame(animation.current)
+    void Promise.allSettled([...pending])
+      .then(() => win.emit('ink-idle-' + token))
+      .catch(() => {})
+  })
   useEvent('close-pin', leave)
   useEvent<InkCommand>('ink-command', ({ action, brush }) => {
     activeBrush.current = brush
@@ -144,6 +166,7 @@ export function InkStage() {
     layout()
     void call('load')
       .then((v) => {
+        if (stopping.current) return
         if (activeBrush.current === undefined) activeBrush.current = v.brush
         configure({ ...v, brush: activeBrush.current })
       })
@@ -183,6 +206,7 @@ export function InkStage() {
           lens={lens}
           index={index}
           area={area}
+          read={(index) => send<ArrayBuffer>('recording_lens', { id: token, index })}
           lost={lost}
           ready={(i) => {
             ready.add(i)

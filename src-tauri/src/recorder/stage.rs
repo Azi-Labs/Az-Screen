@@ -3,6 +3,7 @@
 //! Controls remain in the separate, excluded shot window.
 use super::{platform, AppHandle, Emitter, Manager, Rect, Result, Run, SeqCst, Status, View};
 use serde::{Deserialize, Serialize};
+use tauri::Listener;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Lens {
@@ -94,8 +95,20 @@ impl Stage {
         if self.opened {
             if let Some(w) = app.get_webview_window(&label(token)) {
                 let _ = w.set_ignore_cursor_events(true);
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let listener = app.once(format!("ink-idle-{token}"), move |_| {
+                    let _ = tx.try_send(());
+                });
+                let _ = w.emit_to(w.label(), "ink-stop", token);
                 let _ = w.hide();
-                let _ = w.destroy();
+                // A pending lens request can be waiting for the recording
+                // lock held by this caller. Let it reply before destroying
+                // the WebView, without holding up stop or draft finalization.
+                std::thread::spawn(move || {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
+                    w.app_handle().unlisten(listener);
+                    let _ = w.destroy();
+                });
             }
             self.opened = false;
         }

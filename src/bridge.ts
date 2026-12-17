@@ -74,5 +74,20 @@ async function packet(
   const body = await new Blob([len, meta, await png(canvas)]).arrayBuffer()
   return new Uint8Array(body)
 }
-export const option = (kind: string, value: number, ax = 0.5, ay = 0.5) =>
-  invoke('pin_option', { kind, value, ax, ay })
+// Wheel and key repeats can arrive faster than a native resize. Keep each
+// pin's operations in input order, even if one of them fails.
+let pendingOption = Promise.resolve()
+export function option(kind: string, value: number, ax = 0.5, ay = 0.5) {
+  const result = pendingOption.then(() => invoke<void>('pin_option', { kind, value, ax, ay }))
+  pendingOption = result.catch(() => {})
+  return result
+}
+export function managePin(id: number, kind: 'hide' | 'show' | 'locate' | 'close') {
+  return invoke<void>('manage_pin', { id, kind })
+}
+export function nudgePin(e: KeyboardEvent, tip: (error: unknown) => void) {
+  const step = e.shiftKey ? 10 : 1
+  const x = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
+  const y = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
+  void option('nudge', 0, x, y).catch(tip)
+}

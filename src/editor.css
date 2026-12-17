@@ -67,6 +67,22 @@
   padding: 4px 9px;
   font-weight: 600;
 }
+.size button {
+  display: inline-flex;
+  vertical-align: middle;
+  margin: -3px -6px -3px 7px;
+  padding: 0;
+  width: 25px;
+  height: 21px;
+  pointer-events: auto;
+  color: #dce7ff;
+  border-left: 1px solid #ffffff38;
+  border-radius: 0 5px 5px 0;
+}
+.size button:hover {
+  background: #ffffff24;
+  color: white;
+}
 .lens {
   border-radius: 10px;
   border: 1px solid #ffffff76;
@@ -133,6 +149,20 @@
   height: 31px;
   border-radius: 7px;
   flex-shrink: 0;
+}
+.toolbar[data-dense='true'] > .tools:first-child {
+  gap: 1px;
+}
+.toolbar[data-dense='true'] > .tools:first-child button:not(.handle) {
+  width: 26px;
+  height: 28px;
+}
+.toolbar[data-dense='true'] > .tools:first-child button svg {
+  width: 16px;
+  height: 16px;
+}
+.toolbar[data-dense='true'] > .tools:first-child em {
+  display: none;
 }
 .tools button:enabled:hover,
 .pin-actions button:hover,

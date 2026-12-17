@@ -21,21 +21,32 @@ import {
   LifeBuoy,
   ArrowUpRight,
   Images,
+  Eye,
+  EyeOff,
+  StickyNote,
   MousePointer2,
   Power,
   AlertCircle,
   Check,
 } from 'lucide-react'
-import { command, describe, mac, useEvent, win } from './bridge'
+import { command, describe, mac, managePin, useEvent, win } from './bridge'
 import { toolNames, defaultTools, type Tool, type Settings } from './model'
 import brand from '../src-tauri/icons/64x64.png'
 import art from './assets/viewfinder.svg'
 import { Recovery } from './Recorder'
 import { Library, StorageSettings, Confirm } from './Library'
 import './home.css'
-type PinList = { items: [number, number, number][]; closed: number }
+type DesktopPin = {
+  id: number
+  width: number
+  height: number
+  hidden: boolean
+  group: boolean
+  pass: boolean
+}
+type PinList = { items: DesktopPin[]; closed: number }
 const pages = ['工作台', '贴图', '历史', '设置']
-const titles = ['截图', '剪贴板贴图', '恢复贴图']
+const titles = ['截图', '剪贴板贴图', '恢复贴图', '隐藏或显示贴图']
 const hints = [
   ['拖动', '框选区域，单击选中控件或窗口'],
   ['G / L / O', '录屏 / 长截图 / 识别文字'],
@@ -64,8 +75,14 @@ export function Home() {
     clearTimeout(timer.current)
     timer.current = window.setTimeout(() => say(''), 4200)
   }
+  const request = useRef(0)
   function refresh() {
-    void invoke<PinList>('pins').then(list).catch(tip)
+    const current = ++request.current
+    void invoke<PinList>('pins')
+      .then((data) => {
+        if (current === request.current) list(data)
+      })
+      .catch(tip)
   }
   useEvent('pins', refresh)
   useEvent<string>('notice', tip)
@@ -111,6 +128,13 @@ export function Home() {
     return () => window.removeEventListener('keydown', key)
   }, [recording])
   const count = pins.items.length
+  const hidden = pins.items.filter((p) => p.hidden).length
+  const toggleLabel =
+    hidden < count
+      ? '隐藏所有贴图'
+      : pins.items.some((p) => p.group)
+        ? '恢复刚隐藏的贴图'
+        : '显示所有贴图'
   const tools = prefs?.tools?.length ? prefs.tools : defaultTools
   function toggleTool(t: Tool) {
     if (tools.includes(t)) {
@@ -230,7 +254,15 @@ export function Home() {
               </button>
             </div>
             <div className="sub">
-              <span>已打开 {count} 张</span>
+              <span>
+                {count} 张贴图{hidden > 0 && ' · 已隐藏 ' + hidden + ' 张'}
+              </span>
+              {count > 0 && (
+                <button className="link push" onClick={() => action('toggle-pins')}>
+                  {hidden < count ? <EyeOff /> : <Eye />}
+                  {toggleLabel}
+                </button>
+              )}
               <button className="link" onClick={() => action('rescue')} disabled={!count}>
                 <LifeBuoy />
                 找回全部并解除穿透
@@ -244,22 +276,37 @@ export function Home() {
                   <p>截图后按 {command} + T，或贴出剪贴板里的图片、文字和颜色。</p>
                 </div>
               ) : (
-                pins.items.map(([id, w, h], i) => (
-                  <div className="row" key={id}>
-                    <Pin />
-                    <b>贴图 {i + 1}</b>
-                    <span>{w ? w + ' × ' + h + ' px' : '文字或颜色'}</span>
+                pins.items.map(({ id, width, height, hidden, pass }, i) => (
+                  <div className="row pin-row" key={id} data-hidden={hidden}>
+                    {width ? <Images /> : <StickyNote />}
+                    <b>
+                      {width ? '图片' : '便签'} {i + 1}
+                    </b>
+                    <span>{width ? width + ' × ' + height + ' px' : '文字或颜色'}</span>
+                    {(hidden || pass) && (
+                      <small>
+                        {[hidden && '已隐藏', pass && '穿透'].filter(Boolean).join(' · ')}
+                      </small>
+                    )}
                     <button
                       className="link push"
-                      onClick={() => invoke('manage_pin', { id, close: false })}
+                      onClick={() => void managePin(id, hidden ? 'show' : 'hide').catch(tip)}
                     >
-                      定位
+                      {hidden ? <Eye /> : <EyeOff />}
+                      {hidden ? '显示' : '隐藏'}
+                    </button>
+                    <button
+                      className="link"
+                      title={pass ? '定位到这张贴图并解除穿透' : '定位到这张贴图'}
+                      onClick={() => void managePin(id, 'locate').catch(tip)}
+                    >
+                      {pass ? '解除穿透' : '定位'}
                       <ArrowUpRight />
                     </button>
                     <button
                       className="lite"
                       title="关闭这张贴图"
-                      onClick={() => invoke('manage_pin', { id, close: true })}
+                      onClick={() => void managePin(id, 'close').catch(tip)}
                     >
                       <X />
                     </button>
@@ -306,8 +353,21 @@ export function Home() {
                     onBlur={() => listen(-1)}
                     onClick={() => listen(i)}
                   >
-                    {recording === i ? '按下新组合键…' : <Keys value={prefs.keys[i]} />}
+                    {recording === i ? (
+                      '按下新组合键…'
+                    ) : (
+                      <Keys value={i === 3 ? prefs.toggle_pins || '' : prefs.keys[i]} />
+                    )}
                   </button>
+                  {i === 3 && (prefs.toggle_pins || prefs.notices.some((n) => n.startsWith(t))) && (
+                    <button
+                      className="lite"
+                      title="清除隐藏或显示贴图快捷键"
+                      onClick={() => change('key', '', i)}
+                    >
+                      <X />
+                    </button>
+                  )}
                 </div>
               ))}
             </section>

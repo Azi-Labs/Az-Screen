@@ -210,7 +210,14 @@ export function Reader({ s }: { s: Session }) {
     <>
       <div
         className={s.reading ? 'reading' : 'reading passive'}
+        onDoubleClick={(e) => {
+          if (!s.reading && s.pin && e.shiftKey) s.double(e)
+        }}
         onPointerDown={(e) => {
+          if (s.pin && !s.reading && (e.button === 1 || (e.button === 0 && e.shiftKey))) {
+            s.down(e)
+            return
+          }
           if (s.pin && e.altKey && e.button === 0) {
             void win.startDragging().catch(s.tip)
             return

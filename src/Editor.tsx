@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { RefreshCw } from 'lucide-react'
 import { Recorder } from './Recorder'
 import { ScrollCapture, DocumentBar } from './ScrollCapture'
 import { Reader } from './Reader'
@@ -113,11 +114,33 @@ function Selection({ s }: { s: Session }) {
       <div
         className="size"
         style={{
-          left: clamp(r.x, v.x + 5, v.x + v.w - 120),
+          left: clamp(r.x, v.x + 5, v.x + v.w - 142),
           top: clamp(r.y - 31, v.y + 5, v.y + v.h - 25),
         }}
       >
         {size.w} × {size.h}
+        {s.region &&
+          !s.gesture &&
+          !s.hideBar &&
+          !s.reading &&
+          !s.typing &&
+          !s.scrolling &&
+          !s.recording && (
+            <button
+              type="button"
+              title="刷新截图  F5 · 按住 F5 预览桌面"
+              aria-label="刷新截图"
+              disabled={s.busy}
+              onPointerDown={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onClick={() => void s.refresh()}
+            >
+              <RefreshCw size={13} />
+            </button>
+          )}
         {!s.region && s.levels.length > 0 && (
           <span>
             　{s.level + 1}/{s.levels.length} · 滚轮切换
@@ -192,6 +215,10 @@ export function Editor(props: Props) {
   useEvent('close-pin', () => {
     if (!s.scrolling && !s.recording) void s.close()
   })
+  useEvent<boolean>('pin-pass', (pass) => {
+    s.pass = pass
+    s.render()
+  })
   useEvent('recover', () => {
     s.pass = false
     s.menu = undefined
@@ -199,6 +226,7 @@ export function Editor(props: Props) {
   })
   useEffect(() => {
     const blur = () => {
+      s.endRefresh?.(false)
       s.bypass = false
       s.draggingSpace = false
       s.dragStart = undefined
@@ -255,6 +283,7 @@ export function Editor(props: Props) {
       window.removeEventListener('resize', s.frame)
       window.removeEventListener('blur', blur)
       window.removeEventListener('wheel', s.wheel)
+      s.endRefresh?.(false)
       cancelAnimationFrame(s.redraw)
       s.stopProbe()
       clearTimeout(s.messageTimer)
@@ -281,7 +310,7 @@ export function Editor(props: Props) {
         }}
         onDoubleClick={(e) => s.double(e)}
       >
-        <div className="photo" style={{ opacity: s.opacity }}>
+        <div className="photo" style={{ opacity: s.pass ? Math.min(s.opacity, 0.5) : s.opacity }}>
           <div
             ref={background}
             className="frozen"
@@ -293,7 +322,7 @@ export function Editor(props: Props) {
           {showPaint && <canvas className="composite" ref={output} style={position(crop)} />}
         </div>
         {!s.pin && !s.long && <Selection s={s} />}
-        <Focus s={s} />
+        {!s.pass && <Focus s={s} />}
       </div>
       {s.recording && (
         <Recorder
@@ -317,10 +346,11 @@ export function Editor(props: Props) {
         s.edit &&
         !s.gesture &&
         !s.typing &&
+        !s.pass &&
         !s.menu &&
         !s.hideBar && <Toolbar s={s} />}
       {!s.reading && s.pin && <PinControls s={s} />}
-      {(s.notice || s.busy) && (
+      {!s.menu && (s.notice || s.busy) && (
         <div
           role="status"
           className="toast"

@@ -30,6 +30,7 @@ import {
   X,
   ZoomIn,
   PencilLine,
+  EyeOff,
   Ellipsis,
 } from 'lucide-react'
 import { command } from './bridge'
@@ -81,7 +82,12 @@ export function Toolbar({ s }: { s: Session }) {
   const kind = s.activeTool,
     style = s.style,
     v = viewport(s)
-  const favorites: Tool[] = ['select', ...s.favorites]
+  // Fit the current monitor, even when the WebView spans several screens.
+  // Keep output actions together and move overflow tools into the chevron.
+  const fixed = s.pin ? 8 : s.long ? 9 : 11
+  const dense = v.w < (fixed + s.favorites.length) * 33 + 55
+  const limit = dense ? Math.max(0, Math.floor((v.w - 38) / 27) - fixed) : s.favorites.length
+  const favorites: Tool[] = ['select', ...s.favorites.slice(0, limit)]
   const extra = (Object.keys(tools) as Tool[]).filter((t) => !favorites.includes(t))
   useLayoutEffect(() => {
     const el = root.current!
@@ -101,6 +107,7 @@ export function Toolbar({ s }: { s: Session }) {
     <div
       ref={root}
       className="toolbar"
+      data-dense={dense}
       style={{ maxWidth: v.w - 8, maxHeight: v.h - 8 }}
       onPointerDown={(e) => e.stopPropagation()}
     >
@@ -247,7 +254,7 @@ export function PinControls({ s }: { s: Session }) {
       <div
         className="pin-menu"
         style={{
-          top: clamp(menu.y, 2, Math.max(2, innerHeight - 264)),
+          top: clamp(menu.y, 2, Math.max(2, innerHeight - 289)),
           left: clamp(menu.x, 2, Math.max(2, innerWidth - 178)),
         }}
       >
@@ -277,10 +284,14 @@ export function PinControls({ s }: { s: Session }) {
           <Focus />
           原始大小<small>0</small>
         </button>
-        <button onClick={() => s.toggleCompact()}>
+        <button title="浏览时按 Shift 双击贴图" onClick={() => s.toggleCompact()}>
           <PanelTopClose />
           {s.compact ? '还原贴图' : '缩略显示'}
-          <small>R</small>
+          {!s.edit && <small>R</small>}
+        </button>
+        <button title="隐藏后可从托盘或工作台显示" onClick={() => s.hide()}>
+          <EyeOff />
+          隐藏贴图{!s.edit && <small>B</small>}
         </button>
         <button title="从托盘找回贴图并解除穿透" onClick={() => s.through()}>
           <MousePointerClick />

@@ -6,6 +6,7 @@ extern "C" {
     fn az_displays(ctx: *mut c_void, add: Windows);
     fn az_grab(ctx: *mut c_void, add: Windows, pixels: Pixels) -> i32;
     fn az_position(handle: *mut c_void, rect: Rect, set: bool) -> Rect;
+    fn az_peek(handle: *mut c_void, active: bool);
     fn az_cursor() -> Rect;
     fn az_foreground() -> usize;
     fn az_restore(pid: usize);
@@ -57,7 +58,13 @@ pub fn displays() -> Vec<Rect> {
     b.windows.sort_by_key(|r| (r.x, r.y));
     b.windows
 }
-pub fn grab() -> Result<crate::geometry::Capture, String> {
+pub fn peek(w: &crate::View, active: bool) -> Result<(), String> {
+    let h = w.ns_window().map_err(|e| e.to_string())?;
+    unsafe { az_peek(h, active) }
+    Ok(())
+}
+// The editor is above the normal window layer used for snap candidates.
+pub fn grab(_exclude: Option<&crate::View>) -> Result<crate::geometry::Capture, String> {
     let mut b = Buffer::default();
     let error = unsafe { az_grab((&mut b as *mut Buffer).cast(), add, pixels) };
     match error {

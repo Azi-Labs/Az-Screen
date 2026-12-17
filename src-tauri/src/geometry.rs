@@ -103,10 +103,24 @@ pub struct Scene {
     pub repeat: bool,
 }
 impl Scene {
-    pub fn snapshot(id: u64) -> Result<Self, String> {
+    fn sampling_layout(&self) -> Vec<(Rect, usize, usize)> {
+        let mut layout: Vec<_> = self
+            .tiles
+            .iter()
+            .map(|t| (t.bounds, t.width, t.height))
+            .collect();
+        layout.sort_by_key(|(r, w, h)| (r.x, r.y, r.w, r.h, *w, *h));
+        layout
+    }
+    pub fn same_layout(&self, other: &Scene) -> bool {
+        self.bounds == other.bounds
+            && self.displays == other.displays
+            && self.sampling_layout() == other.sampling_layout()
+    }
+    pub fn snapshot(id: u64, exclude: Option<&crate::View>) -> Result<Self, String> {
         let start = std::time::Instant::now();
         let cursor = crate::platform::cursor();
-        let (displays, windows, tiles) = crate::platform::grab()?;
+        let (displays, windows, tiles) = crate::platform::grab(exclude)?;
         let bounds = envelope(&displays)?;
         Ok(Self {
             id,
@@ -167,18 +181,15 @@ impl Scene {
 // must never silently select another part of the desktop.
 #[derive(Default)]
 pub struct Regions {
+    displays: Vec<Rect>,
     layout: Vec<(Rect, usize, usize)>,
     pub areas: Vec<Rect>,
 }
 impl Regions {
     fn sync(&mut self, scene: &Scene) {
-        let mut layout: Vec<_> = scene
-            .tiles
-            .iter()
-            .map(|t| (t.bounds, t.width, t.height))
-            .collect();
-        layout.sort_by_key(|(r, w, h)| (r.x, r.y, r.w, r.h, *w, *h));
-        if self.layout != layout {
+        let layout = scene.sampling_layout();
+        if self.layout != layout || self.displays != scene.displays {
+            self.displays.clone_from(&scene.displays);
             self.layout = layout;
             self.areas.clear();
         }
@@ -228,6 +239,22 @@ mod tests {
         assert!(scene.regions.is_empty());
         regions.push(&scene, r, 0);
         assert!(regions.areas.is_empty());
+    }
+    #[test]
+    fn regions_expire_if_displays_change_inside_the_same_desktop_bounds() {
+        let b = Rect {
+            x: -10,
+            y: 0,
+            w: 20,
+            h: 10,
+        };
+        let mut s = Scene::pin(1, Tile::new(b, 20, 10, vec![0; 800]).unwrap(), None);
+        s.pin = false;
+        let mut regions = Regions::default();
+        regions.push(&s, b, 5);
+        s.displays = vec![Rect { w: 10, ..b }, Rect { x: 0, w: 10, ..b }];
+        regions.restore(&mut s);
+        assert!(s.regions.is_empty());
     }
     #[test]
     fn negative_origin() {
