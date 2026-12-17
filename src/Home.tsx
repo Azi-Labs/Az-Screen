@@ -27,7 +27,7 @@ import {
 } from 'lucide-react'
 import { command, describe, mac, useEvent, win } from './bridge'
 import { toolNames, defaultTools, type Tool, type Settings } from './model'
-import brand from './assets/az.svg'
+import brand from '../src-tauri/icons/64x64.png'
 import art from './assets/viewfinder.svg'
 import './home.css'
 type PinList = { items: [number, number, number][]; closed: number }
@@ -118,7 +118,7 @@ export function Home() {
   return (
     <div className="home" data-theme={prefs?.theme || 'system'}>
       <header data-tauri-drag-region>
-        <img src={brand} />
+        <img src={brand} alt="" />
         <strong>Az-Screen</strong>
         <div className="window-controls">
           <button title="最小化" onClick={() => win.minimize()}>

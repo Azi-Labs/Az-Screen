@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Az-Screen · 截图与贴图</title>
+  <meta name="description" content="用 Az-Screen 框选屏幕、标注重点，把图片贴在桌面上对照。缩放之后仍可编辑，复制保留原始尺寸。">
+  <link rel="canonical" href="https://azi-labs.github.io/Az-Screen/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Az-Screen">
+  <meta property="og:url" content="https://azi-labs.github.io/Az-Screen/">
+  <meta property="og:title" content="Az-Screen · 截图与贴图">
+  <meta property="og:description" content="用 Az-Screen 框选屏幕、标注重点，把图片贴在桌面上对照。缩放之后仍可编辑，复制保留原始尺寸。">
+  <meta property="og:image" content="https://azi-labs.github.io/Az-Screen/assets/share.jpg">
+  <meta property="og:image:alt" content="蓝色 Az-Screen 取景框和橙色图钉">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://azi-labs.github.io/Az-Screen/assets/share.jpg">
+  <link rel="icon" href="assets/icon.png" type="image/png">
+  <script>try{const t=localStorage.getItem('azi-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch{}</script>
+  <link rel="stylesheet" href="assets/landing.css?v=1">
+  <link rel="stylesheet" href="assets/screen-demo.css?v=1">
+  <script src="assets/model.js?v=1" defer></script>
+  <script src="assets/screen-demo.js?v=1" defer></script>
+  <script src="assets/landing.js?v=1" defer></script>
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <a href="https://azi36.com/" class="brand"><img src="assets/azi.svg" alt="" width="32" height="32">Azi<b>36</b></a>
+      <i class="divide" aria-hidden="true"></i><a class="product" href="#top">Az-Screen</a>
+      <nav aria-label="页面导航">
+        <a href="#try">操作演示</a>
+        <a href="#keys">快捷键</a>
+        <a href="#status">版本进度</a>
+      </nav>
+      <div class="controls">
+        <a href="https://github.com/Azi-Labs/Az-Screen" aria-label="GitHub 源码" title="GitHub 源码"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1C5.93 1 1 5.93 1 12c0 4.86 3.15 8.98 7.52 10.44.55.1.75-.24.75-.53v-2.05c-3.07.66-3.7-1.3-3.7-1.3-.5-1.29-1.22-1.63-1.22-1.63-1-.68.08-.67.08-.67 1.1.08 1.69 1.14 1.69 1.14.97 1.68 2.56 1.19 3.18.91.1-.7.38-1.19.7-1.46-2.45-.27-5.02-1.22-5.02-5.44 0-1.2.43-2.19 1.14-2.96-.11-.27-.49-1.4.11-2.92 0 0 .92-.29 3.02 1.13a10.48 10.48 0 0 1 5.5 0c2.1-1.42 3.02-1.13 3.02-1.13.6 1.52.22 2.65.11 2.92.71.77 1.14 1.76 1.14 2.96 0 4.23-2.58 5.16-5.03 5.43.39.34.74 1.01.74 2.04v3.03c0 .29.2.63.76.53A11.01 11.01 0 0 0 23 12Z"/></svg></a>
+        <button id="theme" type="button" aria-label="切换深浅色" title="切换深浅色">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <g class="moon"><path d="M20.8 13.3A9 9 0 0 1 10.7 3.2a9 9 0 1 0 10.1 10.1Z"/></g>
+            <g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"/></g>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+  <main id="top">
+    <section class="hero wrap" aria-labelledby="title">
+      <div class="intro">
+        <a class="edition" href="#status"><i></i>v0.2.0 <span>内部试用</span></a>
+        <h1 id="title">Az-Screen</h1>
+        <h2>截图，标注，<em>贴在手边。</em></h2>
+        <p>把参考图贴在正在写的文档旁边。缩小后还能改箭头和文字，复制时依然是原图尺寸。</p>
+        <div class="actions">
+          <a href="#try" class="primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3M7 17l5-10 3.5 7H12"/><circle cx="16.7" cy="17" r=".9" fill="currentColor"/></svg>试试标注</a>
+          <a href="https://github.com/Azi-Labs/Az-Screen">查看源码 <svg width="18" height="18" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        </div>
+        <small>Windows x64 内测 <span>·</span> macOS 适配中</small>
+      </div>
+      <div class="visual prod" data-p="screen">
+        <svg class="blueprint" viewBox="0 0 720 540" fill="none" stroke="currentColor" aria-hidden="true"><g transform="translate(360 270) rotate(-8)">
+          <rect x="-282" y="-193" width="564" height="386" rx="4" class="thread"/>
+          <path d="M-324-193H324M-324 193H324M-282-242V242M282-242V242" opacity=".48"/>
+          <path d="M-255-121V-165H-211M211-165H255V-121M255 121V165H211M-211 165H-255V121" stroke-width="3"/>
+          <g class="points"><path d="M-288-199h12v12h-12zM276-199h12v12h-12zM-288 187h12v12h-12zM276 187h12v12h-12zM-288-6h12V6h-12zM276-6h12V6h-12z"/></g>
+        </g></svg>
+        <div class="prod-face" data-orbit>
+          <img src="assets/screen.webp" width="640" height="640" alt="Az-Screen 蓝色取景框与橙色图钉" draggable="false">
+        </div>
+      </div>
+    </section>
+    <section id="try" class="wrap work">
+      <div class="section-copy">
+        <p class="eyebrow">操作演示</p>
+        <h2>把落日贴出来。</h2>
+        <p>在这张风景图上拖出选区，画一支箭头，再点「贴图」。拖动小图找个合适的位置，双击就能回去接着改。</p>
+        <p class="caption">示例只在网页内运行，无需读取屏幕。</p>
+      </div>
+      <div class="az-demo" role="region" aria-label="截图与贴图演示">
+        <img src="images/editor.png" width="1100" height="720" alt="桌面版截图标注示例">
+        <noscript>启用 JavaScript 即可在页面内试用。</noscript>
+      </div>
+    </section>
+    <section id="keys" class="wrap work">
+      <div class="section-copy">
+        <p class="eyebrow">桌面快捷键</p>
+        <h2>少切几次窗口。</h2>
+        <p>快捷键冲突时，工作台会显示当前可用的组合键。你也可以在设置里换成自己熟悉的按法。</p>
+      </div>
+      <dl class="shortcuts">
+        <div><dt>开始截图</dt><dd><kbd>Ctrl</kbd><kbd>1</kbd></dd></div>
+        <div><dt>贴出剪贴板图片</dt><dd><kbd>Ctrl</kbd><kbd>2</kbd></dd></div>
+        <div><dt>恢复最近关闭的贴图</dt><dd><kbd>Ctrl</kbd><kbd>3</kbd></dd></div>
+        <div><dt>原位贴图</dt><dd><kbd>Ctrl / ⌘</kbd><kbd>T</kbd></dd></div>
+        <div><dt>继续编辑贴图</dt><dd><kbd>E</kbd></dd></div>
+        <div><dt>调整贴图透明度</dt><dd><kbd>Ctrl / ⌘</kbd><kbd>滚轮</kbd></dd></div>
+      </dl>
+    </section>
+    <section id="status" class="wrap work">
+      <div class="section-copy">
+        <p class="eyebrow">版本进度</p>
+        <h2>桌面版正在内测。</h2>
+        <p>Windows x64 已完成首轮本地测试。macOS 14 及以上版本仍待真机验证。目前尚未公开安装包。</p>
+        <div class="actions">
+          <a class="primary" href="https://github.com/Azi-Labs/Az-Screen#开发与构建">从源码运行 <svg width="18" height="18" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+          <a href="https://github.com/Azi-Labs/Az-Screen/blob/main/docs/m0-m2.md">验收记录 <svg width="18" height="18" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        </div>
+      </div>
+      <picture class="window">
+        <source media="(prefers-color-scheme: dark)" srcset="images/settings-dark.png">
+        <img src="images/workbench.png" alt="Az-Screen 工作台与设置界面" width="910" height="610" loading="lazy">
+      </picture>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a href="https://azi36.com/">© 2026 Azi36</a>
+    <a href="https://azi36.com/products/">更多产品</a>
+    <a href="https://github.com/Azi-Labs/Az-Screen/issues">反馈问题 <svg width="18" height="18" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+  </footer>
+</body>
+</html>

@@ -1,5 +1,7 @@
 # Az-Screen
 
+[产品官网](https://azi-labs.github.io/Az-Screen/) · [在线标注演示](https://azi-labs.github.io/Az-Screen/#try) · [桌面快捷键](https://azi-labs.github.io/Az-Screen/#keys)
+
 Windows 与 macOS 的本地截图、标注和贴图工具。当前版本 **0.2.0 · M0–M2 内部试用**。Windows x64 已构建，本次尚未完成 macOS 编译与真机验收。
 
 ![Az-Screen 工作台](docs/images/workbench.png)
