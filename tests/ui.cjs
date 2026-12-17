@@ -1,5 +1,6 @@
 // Exercise the bundled UI with generated pixels. No native permission or personal images needed.
 const scrollUI = require('./scroll-ui.cjs')
+const recorderUI = require('./recorder-ui.cjs')
 const { chromium } = require('playwright-core')
 const fs = require('node:fs'),
   assert = require('node:assert/strict'),
@@ -57,6 +58,7 @@ function mock({ label, scene, base }) {
         return { ...prefs }
       }
       if (key === 'pins') return { items: [], closed: 1 }
+      if (key.startsWith('recording_')) return window.recMock(key, p)
       if (key.startsWith('scroll_')) return window.scrollMock(key, p)
       if (key === 'frame') {
         const t = scene.tiles[p.index],
@@ -167,6 +169,7 @@ async function run() {
       console.error(e)
       errors.push(String(e))
     })
+    await p.addInitScript(recorderUI.install)
     await p.addInitScript(scrollUI.install)
     await p.addInitScript(mock, { label, scene, base })
     await p.goto('http://127.0.0.1:' + server.address().port)
@@ -419,7 +422,7 @@ async function run() {
     await mixed.close()
     const draw = await page('shot', 1100, 720, { ...scene, id: 10 })
     await drag(draw, 130, 60, 965, 540)
-    for (const [i, k] of ['r', 'i', 'g', 'p', 'h', 'b', 'm'].entries()) {
+    for (const [i, k] of ['r', 'i', 'f', 'p', 'h', 'b', 'm'].entries()) {
       await draw.keyboard.press(k)
       await drag(draw, 155 + i * 110, 162, 230 + i * 110, 308)
     }
@@ -612,6 +615,7 @@ async function run() {
       'PASS color / edited note / checkpoint / search / source / re-pin / safe clear / narrow dark',
     )
     await scrollUI.test({ page, scene, shot, drag, event, button, active, output })
+    await recorderUI.test({ page, scene, shot, drag, event, button, output })
     if (process.env.AZ_SCREEN_BENCH === '1') {
       const rect = { x: 0, y: 0, w: 3840, h: 2160 }
       const large = await page('shot', 3840, 2160, {

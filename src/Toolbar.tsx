@@ -21,6 +21,7 @@ import {
   Redo2,
   ScanText,
   GalleryVerticalEnd,
+  Video,
   RectangleHorizontal,
   Square,
   Trash2,
@@ -153,7 +154,16 @@ export function Toolbar({ s }: { s: Session }) {
         </button>
         <em />
         {!s.pin && !s.long && (
-          <button title="长截图  L" aria-label="长截图" onClick={() => s.beginScroll()}>
+          <button
+            title="录制屏幕  G"
+            aria-label="录制屏幕"
+            onClick={() => s.beginCaptureTool(true)}
+          >
+            <Video />
+          </button>
+        )}
+        {!s.pin && !s.long && (
+          <button title="长截图  L" aria-label="长截图" onClick={() => s.beginCaptureTool()}>
             <GalleryVerticalEnd />
           </button>
         )}

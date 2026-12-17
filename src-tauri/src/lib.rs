@@ -13,6 +13,7 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
+mod recorder;
 mod scroll;
 mod settings;
 #[cfg(feature = "smoke")]
@@ -50,6 +51,7 @@ struct Status {
     changing: Mutex<()>,
     capture_lock: Mutex<()>,
     scroll: Mutex<Option<scroll::Run>>,
+    recording: Mutex<Option<recorder::Run>>,
     scroll_stop: std::sync::atomic::AtomicBool,
     copy_lock: Mutex<()>,
     copy_seq: AtomicU64,
@@ -233,6 +235,9 @@ fn reveal(app: &AppHandle, label: Option<&str>) {
     }
 }
 fn launch(app: &AppHandle, action: String) {
+    if recorder::route(app, &action) {
+        return;
+    }
     let app = app.clone();
     let st = app.state::<Status>();
     let id = st.next();
@@ -262,6 +267,7 @@ fn launch(app: &AppHandle, action: String) {
                 reveal(&app, None);
                 Ok(())
             }
+            "record-pause" | "record-stop" => Err("请先框选区域，按 G 开始录屏".to_string()),
             "home" => {
                 show_main(&app);
                 Ok(())
@@ -666,6 +672,8 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = MenuBuilder::new(app)
         .text("capture", "截图")
         .text("delay", "3 秒后截图")
+        .text("record-pause", "暂停 / 继续录屏")
+        .text("record-stop", "停止录屏")
         .text("paste", "从剪贴板贴图")
         .separator()
         .text("restore", "恢复最近关闭的贴图")
@@ -704,6 +712,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(Status::default())
+        .register_asynchronous_uri_scheme_protocol("azmedia", recorder::media::respond)
         .setup(|app| {
             #[cfg(feature = "smoke")]
             if smoke::on() {
@@ -749,6 +758,10 @@ pub fn run() {
             pin_option,
             publish,
             ocr::recognize,
+            recorder::recording_begin,
+            recorder::recording_op,
+            recorder::recording_recover,
+            recorder::recording_export,
             scroll::scroll_start,
             scroll::scroll_op,
             scroll::scroll_preview,

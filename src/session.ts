@@ -39,7 +39,7 @@ export const bindings: Partial<Record<string, Tool>> = {
   v: 'select',
   r: 'rect',
   i: 'ellipse',
-  g: 'line',
+  f: 'line',
   a: 'arrow',
   p: 'pen',
   h: 'highlighter',
@@ -79,14 +79,25 @@ export class Session {
   candidates = new Map<string, Rect[]>()
   reading = false
   scrolling = false
+  recording = false
   long?: LongImage
-  beginScroll() {
-    if (!this.region || this.pin || this.busy || this.gesture || this.long || this.scrolling) return
+  beginCaptureTool(recording = false) {
+    if (
+      !this.region ||
+      this.pin ||
+      this.busy ||
+      this.gesture ||
+      this.long ||
+      this.scrolling ||
+      this.recording
+    )
+      return
     this.finishText()
     this.stopProbe()
     this.menu = undefined
     this.panel = false
-    this.scrolling = true
+    if (recording) this.recording = true
+    else this.scrolling = true
     this.render()
   }
   dismissEditor() {
@@ -780,7 +791,7 @@ export class Session {
     }
   }
   wheel = (e: WheelEvent) => {
-    if (this.scrolling) return
+    if (this.scrolling || this.recording) return
     if (e.target instanceof Element && e.target.closest('.readbar')) return
     e.preventDefault()
     if (this.busy || this.gesture || this.typing || this.long?.confirm) return
@@ -809,7 +820,7 @@ export class Session {
       this.scale(this.zoom * (d > 0 ? 1.1 : 1 / 1.1), { x: e.clientX, y: e.clientY })
   }
   key = (e: KeyboardEvent) => {
-    if (this.scrolling) return
+    if (this.scrolling || this.recording) return
     if (this.long?.confirm) {
       if (e.key === 'Escape') {
         this.long.confirm = undefined
@@ -864,7 +875,8 @@ export class Session {
       e.preventDefault()
       return
     }
-    if (k === 'l' && !mod && !e.repeat && !this.pin && !this.long) this.beginScroll()
+    if ((k === 'l' || k === 'g') && !mod && !e.repeat && !this.pin && !this.long)
+      this.beginCaptureTool(k === 'g')
     else if (k === 'o' && !mod && !e.repeat) this.toggleRead()
     else if (this.pin && mod && k === 'a') this.toggleRead('select')
     else if (this.pin && !mod && e.shiftKey && k === 'c') this.toggleRead('copy')

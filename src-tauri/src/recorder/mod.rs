@@ -1,0 +1,785 @@
+//! A single explicitly started take owns the capture worker and its media.
+//! The webview issues transport commands, never polls for raw video frames.
+mod encode;
+pub mod media;
+mod sound;
+use crate::{platform, Rect, Status, View};
+use encode::{Edit, CHANNELS, PREVIEW, VIDEO};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager};
+type Result<T> = std::result::Result<T, String>;
+const META: &str = "az-take-v1.json";
+const MAX_MS: u64 = 4 * 60 * 60 * 1000;
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+pub struct Options {
+    fps: u32,
+    delay: u32,
+    cursor: bool,
+    audio: [bool; 2],
+    quick: bool,
+}
+impl Options {
+    fn validate(self) -> Result<Self> {
+        if ![5, 16, 24, 30, 60].contains(&self.fps) || ![0, 1, 2, 3, 5, 10].contains(&self.delay) {
+            Err("帧率或录制延迟无效".into())
+        } else {
+            Ok(self)
+        }
+    }
+}
+#[derive(Serialize, Clone)]
+pub struct Info {
+    token: u64,
+    phase: &'static str,
+    ms: u64,
+    remaining: u32,
+    width: usize,
+    height: usize,
+    progress: u64,
+    options: Options,
+    warning: String,
+}
+#[derive(Default)]
+struct Clock {
+    total: Duration,
+    started: Option<Instant>,
+}
+impl Clock {
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.total
+            + self
+                .started
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
+    }
+    fn pause(&mut self, now: Instant) {
+        self.total = self.elapsed(now);
+        self.started = None
+    }
+    fn play(&mut self, now: Instant) {
+        self.started.get_or_insert(now);
+    }
+}
+struct Live {
+    info: Info,
+    clock: Clock,
+}
+struct Board {
+    live: Mutex<Live>,
+    abort: AtomicBool,
+    progress: AtomicU64,
+}
+impl Board {
+    fn new(token: u64, options: Options) -> Self {
+        let info = Info {
+            token,
+            phase: if options.delay > 0 {
+                "countdown"
+            } else {
+                "starting"
+            },
+            remaining: options.delay,
+            options,
+            ms: 0,
+            width: 0,
+            height: 0,
+            progress: 0,
+            warning: String::new(),
+        };
+        Self {
+            live: Mutex::new(Live {
+                info,
+                clock: Clock::default(),
+            }),
+            abort: AtomicBool::new(false),
+            progress: AtomicU64::new(0),
+        }
+    }
+    fn snapshot(&self) -> Info {
+        let live = self.live.lock().unwrap();
+        let mut info = live.info.clone();
+        if matches!(info.phase, "recording" | "paused" | "stopping") {
+            info.ms = live.clock.elapsed(Instant::now()).as_millis() as u64;
+        }
+        info.progress = self.progress.load(SeqCst);
+        info
+    }
+    fn sample_time(&self) -> Option<u64> {
+        let live = self.live.lock().unwrap();
+        (live.info.phase == "recording")
+            .then(|| (live.clock.elapsed(Instant::now()).as_micros() * 48 / 1000) as u64)
+    }
+    fn audio_window(&self, rate: u32) -> Option<(u64, usize)> {
+        let live = self.live.lock().unwrap();
+        if live.info.phase != "recording" {
+            return None;
+        }
+        let now = Instant::now();
+        let since = now.saturating_duration_since(live.clock.started?);
+        let frames = (since.as_nanos() * rate as u128 / 1_000_000_000) as usize;
+        Some((
+            (live.clock.elapsed(now).as_micros() * 48 / 1000) as u64,
+            frames,
+        ))
+    }
+    fn transport(&self, kind: &str) -> Result<()> {
+        let mut live = self.live.lock().unwrap();
+        let now = Instant::now();
+        match (kind, live.info.phase) {
+            ("pause", "recording") => {
+                live.clock.pause(now);
+                live.info.phase = "paused";
+            }
+            ("resume", "paused") => {
+                live.clock.play(now);
+                live.info.phase = "recording";
+            }
+            ("stop", "recording" | "paused") => {
+                live.clock.pause(now);
+                live.info.phase = "stopping";
+            }
+            ("cancel", "exporting") => {
+                self.abort.store(true, SeqCst);
+            }
+            ("status", _) => {}
+            _ => return Err("录制状态已改变，请重试".into()),
+        }
+        Ok(())
+    }
+}
+pub struct Run {
+    owner: String,
+    token: u64,
+    dir: PathBuf,
+    panel: Option<(Rect, Rect)>,
+    board: Arc<Board>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+fn root(app: &AppHandle) -> Result<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .map(|d| d.join("recordings"))
+        .map_err(|e| e.to_string())
+}
+fn remove(dir: &Path) -> Result<()> {
+    // Never traverse a directory or delete an unknown file during recovery.
+    for file in [VIDEO, PREVIEW, CHANNELS[0], CHANNELS[1], META] {
+        match fs::remove_file(dir.join(file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    let _ = fs::remove_dir(dir);
+    Ok(())
+}
+fn recoverable(app: &AppHandle) -> Result<Option<(PathBuf, Options)>> {
+    let base = root(app)?;
+    if !base.is_dir() {
+        return Ok(None);
+    }
+    let mut entries: Vec<_> = fs::read_dir(base)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| std::cmp::Reverse(e.metadata().ok().and_then(|m| m.modified().ok())));
+    for entry in entries {
+        if !entry.file_name().to_string_lossy().starts_with("take-")
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let dir = entry.path();
+        if [META, VIDEO, PREVIEW, CHANNELS[0], CHANNELS[1]]
+            .iter()
+            .any(|p| dir.join(p).is_symlink())
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(dir.join(META)) else {
+            continue;
+        };
+        let Some(options) = serde_json::from_slice::<Options>(&bytes)
+            .ok()
+            .and_then(|c| c.validate().ok())
+        else {
+            continue;
+        };
+        return Ok(Some((dir, options)));
+    }
+    Ok(None)
+}
+fn review(dir: &Path, board: &Board) -> Result<()> {
+    let ms = encode::preview(dir)?;
+    let mut live = board.live.lock().unwrap();
+    for (i, name) in CHANNELS.iter().enumerate() {
+        if live.info.options.audio[i] && sound::seal(&dir.join(name), ms).is_err() {
+            live.info.options.audio[i] = false;
+            live.info.warning = "部分音轨无法读取，请检查回放后再保存".into();
+        }
+    }
+    live.info.ms = ms;
+    live.info.phase = "review";
+    Ok(())
+}
+
+fn capture(dir: &Path, area: Rect, displays: &[Rect], board: &Arc<Board>) -> Result<()> {
+    let opts = board.snapshot().options;
+    #[cfg(target_os = "macos")]
+    if opts.audio[1] && !platform::request_mic() {
+        return Err("请在系统设置中允许麦克风，或关闭麦克风录制".into());
+    }
+    if board.abort.load(SeqCst) {
+        return Ok(());
+    }
+    let mut audio: [Option<sound::Audio>; 2] = [None, None];
+    for (i, track) in audio.iter_mut().enumerate() {
+        if opts.audio[i] {
+            *track = Some(sound::Audio::new(dir, i, board.clone())?);
+        }
+    }
+    if board.abort.load(SeqCst) {
+        return Ok(());
+    }
+    let source = platform::RecordSource::new(area, opts.fps, opts.cursor, opts.audio[0])?;
+    record_frames(dir, source, audio, board, || {
+        platform::displays() == displays
+    })
+}
+trait FrameStream {
+    fn read(&mut self) -> Result<(usize, usize, &[u8])>;
+    #[cfg(target_os = "macos")]
+    fn sound(&self) -> Vec<i16> {
+        vec![]
+    }
+}
+impl FrameStream for platform::RecordSource {
+    fn read(&mut self) -> Result<(usize, usize, &[u8])> {
+        self.frame()
+    }
+    #[cfg(target_os = "macos")]
+    fn sound(&self) -> Vec<i16> {
+        self.audio()
+    }
+}
+fn record_frames(
+    dir: &Path,
+    mut source: impl FrameStream,
+    mut audio: [Option<sound::Audio>; 2],
+    board: &Board,
+    layout_ok: impl Fn() -> bool,
+) -> Result<()> {
+    let opts = board.snapshot().options;
+    let (w, h, _) = source.read()?;
+    if w.max(h) > 8192 || w * h > 16 * 1024 * 1024 {
+        return Err("录制画面过大，请缩小选区".into());
+    }
+    let mut writer = encode::Writer::open(dir, w, h, opts.fps)?;
+    let mut next_check = Instant::now();
+    let mut frames = 0u64;
+    #[cfg(target_os = "macos")]
+    if opts.audio[0] {
+        let _ = source.sound();
+    }
+    {
+        let mut live = board.live.lock().unwrap();
+        if board.abort.load(SeqCst) {
+            return Ok(());
+        }
+        live.info.width = w;
+        live.info.height = h;
+        live.info.phase = "recording";
+        live.clock.play(Instant::now());
+    }
+    let result = (|| {
+        loop {
+            if board.abort.load(SeqCst) {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= next_check {
+                if !layout_ok() {
+                    return Err("显示器布局改变，已中断录制".into());
+                }
+                next_check = now + Duration::from_millis(500);
+            }
+            let (phase, elapsed) = {
+                let live = board.live.lock().unwrap();
+                (live.info.phase, live.clock.elapsed(now))
+            };
+            #[cfg(target_os = "macos")]
+            if let Some(t) = audio[0].as_mut() {
+                let data = source.sound();
+                if let Some((at, n)) = board.audio_window(48_000) {
+                    let start = data.len().saturating_sub(n * 2);
+                    t.system(data[start..].to_vec(), at)?
+                }
+            }
+            for t in audio.iter_mut().flatten() {
+                t.drain()?
+            }
+            if phase == "stopping" {
+                break;
+            }
+            if phase == "paused" {
+                thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+            if elapsed.as_millis() >= MAX_MS as u128 {
+                return Err("单次录制达到四小时，已停止".into());
+            }
+            let due = (elapsed.as_nanos() * opts.fps as u128 / 1_000_000_000) as u64 + 1;
+            if due <= frames {
+                thread::sleep(Duration::from_millis(3));
+                continue;
+            }
+            if due - frames > 2 * opts.fps as u64 + 2 {
+                return Err("设备无法跟上所选帧率，已停止。请降低帧率或缩小选区".into());
+            }
+            let (width, height, pixels) = source.read()?;
+            if width != w || height != h {
+                return Err("画面尺寸改变，已停止录制".into());
+            }
+            if board.sample_time().is_none() {
+                continue;
+            }
+            // Capture follows the unpaused monotonic clock. If a frame is
+            // late, repeat a sample without growing an in-memory frame queue.
+            while frames < due {
+                writer.frame(pixels)?;
+                frames += 1;
+            }
+        }
+        Ok(())
+    })();
+    drop(audio);
+    drop(source);
+    if board.abort.load(SeqCst) {
+        return Ok(());
+    }
+    let end = writer.end();
+    result.and(end)
+}
+fn work(dir: &Path, area: Rect, displays: &[Rect], board: &Arc<Board>) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(board.snapshot().options.delay as u64);
+    while Instant::now() < until {
+        if board.abort.load(SeqCst) {
+            return Ok(());
+        }
+        board.live.lock().unwrap().info.remaining =
+            until.saturating_duration_since(Instant::now()).as_secs() as u32 + 1;
+        thread::sleep(Duration::from_millis(40));
+    }
+    if board.abort.load(SeqCst) {
+        return Ok(());
+    }
+    board.live.lock().unwrap().info.phase = "starting";
+    let result = capture(dir, area, displays, board);
+    if board.abort.load(SeqCst) {
+        return Ok(());
+    }
+    {
+        let mut live = board.live.lock().unwrap();
+        live.clock.pause(Instant::now());
+        live.info.phase = "stopping";
+        if let Err(e) = result {
+            if !dir.join(VIDEO).is_file() {
+                return Err(e);
+            }
+            live.info.warning = e;
+            live.info.options.quick = false;
+        }
+    }
+    review(dir, board)
+}
+fn fail(board: &Board, message: String) {
+    let mut live = board.live.lock().unwrap();
+    if live.info.warning.is_empty() {
+        live.info.warning = message
+    }
+    live.info.phase = "failed";
+}
+impl Run {
+    fn restore(&mut self, w: &View) -> Result<()> {
+        if let Some((area, full)) = self.panel {
+            platform::record_panel(w, area, full, false)?;
+            let _ = w.set_focus();
+            self.panel = None;
+        }
+        Ok(())
+    }
+}
+pub fn route(app: &AppHandle, kind: &str) -> bool {
+    if !matches!(
+        kind,
+        "capture" | "delay" | "quit" | "record-stop" | "record-pause"
+    ) {
+        return false;
+    }
+    let st = app.state::<Status>();
+    let Ok(guard) = st.recording.try_lock() else {
+        return true;
+    };
+    let Some(run) = guard.as_ref() else {
+        return false;
+    };
+    let phase = run.board.snapshot().phase;
+    let owner = run.owner.clone();
+    drop(guard);
+    if let Some(w) = app.get_webview_window(&owner) {
+        if phase == "review" || phase == "failed" || kind == "quit" {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        let _ = w.emit("record-control", kind);
+    }
+    true
+}
+fn current<'a>(slot: &'a mut Option<Run>, window: &View, token: u64) -> Result<&'a mut Run> {
+    slot.as_mut()
+        .filter(|r| r.token == token && r.owner == window.label())
+        .ok_or("expired".into())
+}
+
+#[tauri::command]
+pub async fn recording_begin(
+    app: AppHandle,
+    window: View,
+    id: u64,
+    area: Rect,
+    dock: Rect,
+    options: Options,
+) -> Result<Info> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<Status>();
+        if window.label() != "shot" {
+            return Err("请先框选录屏区域".into());
+        }
+        let mut slot = st.recording.lock().unwrap();
+        if slot.is_some() {
+            return Err("已有录制正在处理".into());
+        }
+        st.check(&window, id)?;
+        let options = options.validate()?;
+        let (full, displays) = {
+            let scenes = st.scenes.lock().unwrap();
+            let s = scenes.get("shot").filter(|s| s.id == id).ok_or("expired")?;
+            (s.bounds, s.displays.clone())
+        };
+        if area.w < 32
+            || area.h < 32
+            || !displays
+                .iter()
+                .any(|d| d.intersection(area) == Some(area) && d.intersection(dock) == Some(dock))
+            || dock.w < 100
+            || dock.h < 32
+            || dock.h > 400
+            || platform::displays() != displays
+        {
+            return Err("请在同一显示器内框选至少 32 × 32 的区域".into());
+        }
+        let base = root(&app)?;
+        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let temp = tempfile::Builder::new()
+            .prefix("take-")
+            .tempdir_in(base)
+            .map_err(|e| e.to_string())?;
+        fs::write(
+            temp.path().join(META),
+            serde_json::to_vec(&options).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Err(e) = platform::record_panel(&window, area, dock, true) {
+            let _ = platform::record_panel(&window, area, full, false);
+            return Err(e);
+        }
+        let token = st.next();
+        let board = Arc::new(Board::new(token, options));
+        let dir = temp.keep();
+        let (b, p) = (board.clone(), dir.clone());
+        let worker = thread::spawn(move || {
+            match std::panic::catch_unwind(|| work(&p, area, &displays, &b)) {
+                Ok(Err(e)) => fail(&b, e),
+                Err(_) => fail(&b, "录制意外中断，请尝试从工作台恢复已录内容".into()),
+                Ok(Ok(())) => {}
+            }
+        });
+        let info = board.snapshot();
+        *slot = Some(Run {
+            owner: "shot".into(),
+            token,
+            dir,
+            panel: Some((area, full)),
+            board,
+            worker: Some(worker),
+        });
+        Ok(info)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn recording_op(
+    app: AppHandle,
+    window: View,
+    token: u64,
+    kind: String,
+) -> Result<Option<Info>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<Status>();
+        let mut slot = st.recording.lock().unwrap();
+        let r = current(&mut slot, &window, token)?;
+        if kind == "close" || kind == "keep" {
+            if r.board.snapshot().phase == "exporting" {
+                return Err("请等待导出结束或取消导出".into());
+            }
+            r.board.abort.store(true, SeqCst);
+            if let Some(worker) = r.worker.take() {
+                let _ = worker.join();
+            }
+            r.restore(&window)?;
+            if kind == "close" || !r.dir.join(VIDEO).metadata().is_ok_and(|m| m.len() > 0) {
+                remove(&r.dir)?;
+            }
+            *slot = None;
+            return Ok(None);
+        }
+        r.board.transport(&kind)?;
+        let info = r.board.snapshot();
+        if matches!(info.phase, "review" | "failed") {
+            r.restore(&window)?;
+        }
+        Ok(Some(info))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn recording_recover(app: AppHandle, window: View, kind: String) -> Result<Option<Info>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if window.label() != "main" {
+            return Err("只能在工作台恢复录制".into());
+        }
+        let st = app.state::<Status>();
+        let mut slot = st.recording.lock().unwrap();
+        if slot.is_some() {
+            return Ok(None);
+        }
+        let Some((dir, mut opts)) = recoverable(&app)? else {
+            return Ok(None);
+        };
+        opts.quick = false;
+        let token = st.next();
+        let board = Arc::new(Board::new(token, opts));
+        match kind.as_str() {
+            "check" => return Ok(Some(board.snapshot())),
+            "discard" => {
+                remove(&dir)?;
+                return Ok(None);
+            }
+            "open" => {}
+            _ => return Err("无效的恢复操作".into()),
+        }
+        review(&dir, &board)?;
+        let info = board.snapshot();
+        *slot = Some(Run {
+            owner: "main".into(),
+            token,
+            dir,
+            panel: None,
+            board,
+            worker: None,
+        });
+        Ok(Some(info))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+fn output_path(folder: &Path, format: &str, mode: &str) -> Result<Option<(PathBuf, bool)>> {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let name = format!(
+        "Az-Screen-{:04}{:02}{:02}-{:02}{:02}{:02}",
+        now.year(),
+        now.month() as u8,
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    if mode == "save" {
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("保存录屏")
+            .add_filter(format.to_uppercase(), &[format])
+            .set_directory(folder)
+            .set_file_name(format!("{name}.{format}"))
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        let explicit = path.extension().is_some();
+        if !explicit {
+            path.set_extension(format);
+        }
+        if !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case(format))
+        {
+            return Err(format!("请选择 .{format} 文件"));
+        }
+        return Ok(Some((path, explicit)));
+    }
+    for i in 0..1000 {
+        let suffix = if i > 0 {
+            format!("-{i}")
+        } else {
+            String::new()
+        };
+        let path = folder.join(format!("{name}{suffix}.{format}"));
+        if !path.exists() {
+            return Ok(Some((path, false)));
+        }
+    }
+    Err("文件重名，请另存为".into())
+}
+
+#[tauri::command]
+pub async fn recording_export(
+    app: AppHandle,
+    window: View,
+    token: u64,
+    mode: String,
+    edit: Edit,
+) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !matches!(mode.as_str(), "save" | "quick" | "copy") {
+            return Err("未知的导出操作".into());
+        }
+        let st = app.state::<Status>();
+        let (dir, board, info) = {
+            let mut slot = st.recording.lock().unwrap();
+            let r = current(&mut slot, &window, token)?;
+            let info = r.board.snapshot();
+            if info.phase != "review" {
+                return Err("录制尚未就绪".into());
+            }
+            edit.validate(info.ms)?;
+            r.board.abort.store(false, SeqCst);
+            r.board.progress.store(0, SeqCst);
+            r.board.live.lock().unwrap().info.phase = "exporting";
+            (r.dir.clone(), r.board.clone(), info)
+        };
+        let result = (|| {
+            let folder = PathBuf::from(&st.prefs.lock().unwrap().folder);
+            let top = window.label() == "shot" && mode == "save";
+            if top {
+                let _ = window.set_always_on_top(false);
+            }
+            let path = output_path(&folder, &edit.format, &mode);
+            if top {
+                let _ = window.set_always_on_top(true);
+            }
+            let Some((path, replace)) = path? else {
+                return Ok(String::new());
+            };
+            if path.starts_with(&dir) {
+                return Err("请选择录制缓存以外的位置".into());
+            }
+            encode::export(&dir, &path, replace, &info.options, &edit, &board)?;
+            if mode == "copy" {
+                let _serial = st.copy_lock.lock().unwrap();
+                arboard::Clipboard::new()
+                    .and_then(|mut c| c.set().file_list(&[&path]))
+                    .map_err(|_| format!("已保存到 {}，剪贴板暂不可用", path.display()))?;
+            }
+            Ok(path.display().to_string())
+        })();
+        board.live.lock().unwrap().info.phase = "review";
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    struct Pattern {
+        count: Arc<AtomicUsize>,
+        data: Vec<u8>,
+    }
+    impl FrameStream for Pattern {
+        fn read(&mut self) -> Result<(usize, usize, &[u8])> {
+            self.count.fetch_add(1, SeqCst);
+            self.data[2] = self.data[2].wrapping_add(1);
+            Ok((320, 180, &self.data))
+        }
+    }
+    #[test]
+    #[ignore = "end-to-end FFmpeg clock with synthetic pixels"]
+    fn capture_loop_excludes_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Arc::new(Board::new(
+            1,
+            Options {
+                fps: 24,
+                audio: [false, false],
+                cursor: true,
+                delay: 0,
+                quick: false,
+            },
+        ));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source = Pattern {
+            count: reads.clone(),
+            data: [120, 90, 64, 255].repeat(320 * 180),
+        };
+        let (b, d) = (board.clone(), dir.path().to_owned());
+        let worker = thread::spawn(move || record_frames(&d, source, [None, None], &b, || true));
+        let t = Instant::now();
+        while reads.load(SeqCst) < 9 {
+            if t.elapsed() > Duration::from_secs(6) {
+                board.abort.store(true, SeqCst);
+                panic!("frame clock did not start")
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        board.transport("pause").unwrap();
+        let frozen = board.snapshot().ms;
+        thread::sleep(Duration::from_millis(40));
+        let before = reads.load(SeqCst);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(before, reads.load(SeqCst));
+        assert_eq!(frozen, board.snapshot().ms);
+        board.transport("resume").unwrap();
+        thread::sleep(Duration::from_millis(450));
+        board.transport("stop").unwrap();
+        let expected = board.snapshot().ms;
+        worker.join().unwrap().unwrap();
+        review(dir.path(), &board).unwrap();
+        let ms = board.snapshot().ms;
+        eprintln!("paused 340ms, active {expected}ms, encoded {ms}ms");
+        assert!(expected.abs_diff(ms) < 90);
+        assert!(!dir.path().join(CHANNELS[0]).exists() && !dir.path().join(CHANNELS[1]).exists());
+    }
+    #[test]
+    fn cleanup_keeps_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for name in [META, VIDEO, PREVIEW, CHANNELS[0], CHANNELS[1], "notes.txt"] {
+            fs::write(p.join(name), b"fixture").unwrap();
+        }
+        remove(p).unwrap();
+        assert_eq!(fs::read(p.join("notes.txt")).unwrap(), b"fixture");
+        assert!(!p.join(VIDEO).exists());
+    }
+}

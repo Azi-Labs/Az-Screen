@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { Recorder } from './Recorder'
 import { ScrollCapture, DocumentBar } from './ScrollCapture'
 import { Reader } from './Reader'
 import { describe, output as sendOutput, recognize, useEvent } from './bridge'
@@ -189,7 +190,7 @@ export function Editor(props: Props) {
     return () => clearTimeout(timer.current)
   }, [s, s.history, s.opacity, s.compact, s.zoom])
   useEvent('close-pin', () => {
-    if (!s.scrolling) void s.close()
+    if (!s.scrolling && !s.recording) void s.close()
   })
   useEvent('recover', () => {
     s.pass = false
@@ -265,7 +266,7 @@ export function Editor(props: Props) {
       className={'editor ' + (s.pin ? 'pinned' : 'shot') + (s.busy ? ' busy' : '')}
       data-session={s.scene.id}
       data-long={!!s.long}
-      data-scrolling={s.scrolling}
+      data-scrolling={s.scrolling || s.recording}
     >
       <div
         className="stage"
@@ -293,6 +294,15 @@ export function Editor(props: Props) {
         {!s.pin && !s.long && <Selection s={s} />}
         <Focus s={s} />
       </div>
+      {s.recording && (
+        <Recorder
+          session={s}
+          onClose={() => {
+            s.recording = false
+            s.render()
+          }}
+        />
+      )}
       {s.scrolling && <ScrollCapture s={s} prefs={props.prefs} Editor={Editor} />}
       {s.long && <DocumentBar s={s} />}
       {s.typing && <Input s={s} />}
@@ -300,6 +310,7 @@ export function Editor(props: Props) {
         <Reader s={s} />
       )}
       {!s.scrolling &&
+        !s.recording &&
         !s.reading &&
         s.region &&
         s.edit &&

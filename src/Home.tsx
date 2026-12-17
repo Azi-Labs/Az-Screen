@@ -30,6 +30,7 @@ import { command, describe, mac, useEvent, win } from './bridge'
 import { toolNames, defaultTools, type Tool, type Settings } from './model'
 import brand from '../src-tauri/icons/64x64.png'
 import art from './assets/viewfinder.svg'
+import { Recovery } from './Recorder'
 import { Library, StorageSettings, Confirm } from './Library'
 import './home.css'
 type PinList = { items: [number, number, number][]; closed: number }
@@ -37,7 +38,7 @@ const pages = ['工作台', '贴图', '历史', '设置']
 const titles = ['截图', '剪贴板贴图', '恢复贴图']
 const hints = [
   ['拖动', '框选区域，单击选中控件或窗口'],
-  ['L / O', '长截图 / 识别文字'],
+  ['G / L / O', '录屏 / 长截图 / 识别文字'],
   [command + ' + T', '将当前选区贴到桌面'],
   ['滚轮', '缩放贴图，按住 ' + command + ' 调透明度'],
 ]
@@ -398,8 +399,9 @@ export function Home() {
           </span>
         )}
         <span className="split" />
-        M4 · 开发版
+        M5 · 开发版
       </footer>
+      <Recovery />
       {message && (
         <div className="toast" role="status">
           {message}

@@ -73,7 +73,15 @@ pub fn grab() -> Result<crate::geometry::Capture, String> {
 }
 
 extern "C" {
-    fn az_scroll_start(area: Rect) -> *mut c_void;
+    fn az_stream_start(area: Rect, fps: u32, cursor: bool, audio: bool) -> *mut c_void;
+    fn az_stream_video(
+        h: *mut c_void,
+        ctx: *mut c_void,
+        emit: extern "C" fn(*mut c_void, usize, usize, usize, *const u8) -> bool,
+    ) -> bool;
+    fn az_stream_audio(h: *mut c_void, out: *mut i16, cap: usize) -> usize;
+    fn az_microphone_access() -> bool;
+    fn az_record_outline(area: Rect, active: bool);
     fn az_scroll_check(handle: *mut c_void) -> bool;
     fn az_scroll_read(handle: *mut c_void, ctx: *mut c_void, emit: Pixels) -> bool;
     fn az_scroll_wheel(handle: *mut c_void, x: i32, y: i32, horizontal: bool) -> bool;
@@ -89,7 +97,7 @@ impl Drop for ScrollSource {
 impl ScrollSource {
     pub fn open(w: &crate::View, _full: Rect, area: Rect, dock: Rect) -> Result<Self, String> {
         place(w, dock)?;
-        let handle = unsafe { az_scroll_start(area) };
+        let handle = unsafe { az_stream_start(area, 0, false, false) };
         if handle.is_null() {
             return Err("无法启动滚动采集，请检查屏幕录制权限和选区".into());
         }
@@ -125,4 +133,71 @@ impl ScrollSource {
 }
 pub fn reset_scroll(w: &crate::View, full: Rect) -> Result<(), String> {
     place(w, full)
+}
+
+pub fn record_panel(w: &crate::View, area: Rect, dock: Rect, active: bool) -> Result<(), String> {
+    unsafe {
+        az_record_outline(area, active);
+    }
+    place(w, dock)
+}
+pub fn request_mic() -> bool {
+    unsafe { az_microphone_access() }
+}
+pub struct RecordSource {
+    stream: ScrollSource,
+    bytes: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+extern "C" fn bgra(ctx: *mut c_void, w: usize, h: usize, stride: usize, p: *const u8) -> bool {
+    if p.is_null() || pixel_len(w, h).is_err() || stride < w * 4 {
+        return false;
+    }
+    let v = unsafe { &mut *(ctx.cast::<RecordSource>()) };
+    v.width = w;
+    v.height = h;
+    v.bytes.resize(w * h * 4, 0);
+    for (i, row) in v.bytes.chunks_exact_mut(w * 4).enumerate() {
+        row.copy_from_slice(unsafe { std::slice::from_raw_parts(p.add(i * stride), w * 4) });
+    }
+    true
+}
+impl RecordSource {
+    pub fn new(area: Rect, fps: u32, cursor: bool, audio: bool) -> Result<Self, String> {
+        let handle = unsafe { az_stream_start(area, fps, cursor, audio) };
+        if handle.is_null() {
+            return Err("无法启动录制，请检查屏幕与音频录制权限和选区尺寸".into());
+        }
+        Ok(Self {
+            stream: ScrollSource(handle as usize),
+            bytes: vec![],
+            width: 0,
+            height: 0,
+        })
+    }
+    pub fn frame(&mut self) -> Result<(usize, usize, &[u8]), String> {
+        if !unsafe {
+            az_stream_video(
+                self.stream.0 as *mut c_void,
+                (self as *mut Self).cast(),
+                bgra,
+            )
+        } {
+            return Err("录屏画面已中断".into());
+        }
+        Ok((self.width, self.height, &self.bytes))
+    }
+    pub fn audio(&self) -> Vec<i16> {
+        let mut data = Vec::with_capacity(192000);
+        let n = unsafe {
+            az_stream_audio(
+                self.stream.0 as *mut c_void,
+                data.as_mut_ptr(),
+                data.capacity(),
+            )
+        };
+        unsafe { data.set_len(n) };
+        data
+    }
 }

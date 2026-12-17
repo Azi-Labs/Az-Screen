@@ -191,12 +191,15 @@ size_t az_controls(Bounds root,int32_t x,int32_t y,Bounds *items,size_t limit){
 }
 
 #import <CoreMedia/CoreMedia.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreVideo/CoreVideo.h>
 
 // Only the last complete frame is retained. Callbacks never hold Rust references.
 @interface AZScroll : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic,strong) SCStream *stream;
 @property(nonatomic,strong) id latest;
+@property(nonatomic,strong) NSMutableData *sound;
 @property(nonatomic,strong) dispatch_semaphore_t ready;
 @property(nonatomic) Bounds area;
 @property(nonatomic) pid_t pid;
@@ -207,7 +210,38 @@ size_t az_controls(Bounds root,int32_t x,int32_t y,Bounds *items,size_t limit){
 @implementation AZScroll
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
-    if (self.stopped || type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+    if (self.stopped || !CMSampleBufferIsValid(sample)) return;
+    if (type==SCStreamOutputTypeAudio && self.sound) {
+        const AudioStreamBasicDescription *fmt=CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
+        if (!fmt || fmt->mBitsPerChannel!=32 || !(fmt->mFormatFlags & kAudioFormatFlagIsFloat)) {
+            self.stopped=YES;return;
+        }
+        struct {AudioBufferList list;AudioBuffer extra;} buffers;
+        CMBlockBufferRef block=NULL;
+        OSStatus status=CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample,NULL,&buffers.list,sizeof(buffers),NULL,NULL,0,&block);
+        if (status==noErr && buffers.list.mNumberBuffers>0) {
+            AudioBuffer *ch=buffers.list.mBuffers;
+            size_t n=CMSampleBufferGetNumSamples(sample);
+            NSMutableData *pcm=[NSMutableData dataWithLength:n*4];
+            int16_t *dst=pcm.mutableBytes;
+            for (size_t i=0;i<n;i++) for (size_t c=0;c<2;c++) {
+                AudioBuffer b=ch[MIN(c,buffers.list.mNumberBuffers-1)];
+                if (!b.mData || !b.mNumberChannels) continue;
+                size_t p=i*b.mNumberChannels+MIN(c,b.mNumberChannels-1);
+                if ((p+1)*sizeof(float)<=b.mDataByteSize) {
+                    float value=((float*)b.mData)[p];
+                    dst[i*2+c]=(int16_t)(MAX(-1.f,MIN(1.f,value))*32767.f);
+                }
+            }
+            @synchronized(self.sound){
+                if(self.sound.length<48000*4*2)[self.sound appendData:pcm];
+                else self.stopped=YES;
+            }
+        }
+        if(block)CFRelease(block);
+        return;
+    }
+    if(type!=SCStreamOutputTypeScreen)return;
     NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample,NO);
     NSDictionary *info = attachments.firstObject;
     if (!info || [info[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
@@ -246,7 +280,7 @@ static void stop_scroll(AZScroll *obj) {
     obj.stream = nil;
     [stream stopCaptureWithCompletionHandler:^(NSError *error){}];
 }
-void *az_scroll_start(Bounds area) {
+void *az_stream_start(Bounds area, uint32_t fps, bool cursor, bool systemAudio) {
     @autoreleasepool {
         AZScroll *obj = [AZScroll new];
         obj.area = area;
@@ -254,7 +288,7 @@ void *az_scroll_start(Bounds area) {
         CGRect initial=CGRectZero;
         obj.windowID = target_at(midpoint(area),&pid,&initial);
         obj.initial=initial;
-        if (!obj.windowID || pid<=0 || pid==getpid()) return NULL;
+        if (!fps && (!obj.windowID || pid<=0 || pid==getpid())) return NULL;
         obj.pid = pid;
         obj.ready = dispatch_semaphore_create(0);
         dispatch_semaphore_t loaded = dispatch_semaphore_create(0);
@@ -278,14 +312,18 @@ void *az_scroll_start(Bounds area) {
             cfg.width = (size_t)round(k*area.w);
             cfg.height = (size_t)round(k*area.h);
             if (cfg.width*cfg.height>16777216) return NULL;
-            cfg.minimumFrameInterval = CMTimeMake(1,20);
+            cfg.minimumFrameInterval = CMTimeMake(1,fps?(int32_t)fps:20);
             cfg.queueDepth = 3;
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-            cfg.showsCursor = NO;
+            cfg.showsCursor = cursor;
+            if(systemAudio){cfg.capturesAudio=YES;cfg.sampleRate=48000;cfg.channelCount=2;cfg.excludesCurrentProcessAudio=YES;obj.sound=[NSMutableData data];}
             obj.stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:obj];
             dispatch_queue_t queue = dispatch_queue_create("com.azi36.azscreen.scroll",DISPATCH_QUEUE_SERIAL);
             NSError *error = nil;
             if (![obj.stream addStreamOutput:obj type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error]) {
+                stop_scroll(obj);return NULL;
+            }
+            if(systemAudio && ![obj.stream addStreamOutput:obj type:SCStreamOutputTypeAudio sampleHandlerQueue:queue error:&error]){
                 stop_scroll(obj);return NULL;
             }
             [obj.stream startCaptureWithCompletionHandler:^(NSError *e){
@@ -354,4 +392,74 @@ bool az_scroll_wheel(void *handle,int32_t x,int32_t y,bool horizontal) {
 }
 void az_scroll_stop(void *handle) {
     @autoreleasepool { AZScroll *obj=CFBridgingRelease(handle);stop_scroll(obj); }
+}
+
+bool az_microphone_access(void) {
+    @autoreleasepool {
+        AVAuthorizationStatus status=[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if(status!=AVAuthorizationStatusNotDetermined)return status==AVAuthorizationStatusAuthorized;
+        dispatch_semaphore_t ready=dispatch_semaphore_create(0);
+        __block BOOL ok=NO;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted){
+            ok=granted;dispatch_semaphore_signal(ready);
+        }];
+        return !dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC)) && ok;
+    }
+}
+size_t az_stream_audio(void *handle,int16_t *out,size_t capacity){
+    @autoreleasepool{
+        AZScroll *obj=(__bridge AZScroll *)handle;
+        @synchronized(obj.sound){
+            size_t n=MIN(obj.sound.length/2,capacity);
+            if(n)memcpy(out,obj.sound.bytes,n*2);
+            [obj.sound setLength:0];
+            return n;
+        }
+    }
+}
+bool az_stream_video(void *handle,void *ctx,bool (*emit)(void*,size_t,size_t,size_t,const uint8_t*)){
+    @autoreleasepool{
+        AZScroll *obj=(__bridge AZScroll *)handle;
+        CVPixelBufferRef frame=NULL;
+        @synchronized(obj){
+            if(obj.stopped||!obj.latest)return false;
+            frame=CVPixelBufferRetain((__bridge CVPixelBufferRef)obj.latest);
+        }
+        bool ok=false;
+        if(CVPixelBufferLockBaseAddress(frame,kCVPixelBufferLock_ReadOnly)==kCVReturnSuccess){
+            ok=emit(ctx,CVPixelBufferGetWidth(frame),CVPixelBufferGetHeight(frame),
+                    CVPixelBufferGetBytesPerRow(frame),CVPixelBufferGetBaseAddress(frame));
+            CVPixelBufferUnlockBaseAddress(frame,kCVPixelBufferLock_ReadOnly);
+        }
+        CVPixelBufferRelease(frame);return ok;
+    }
+}
+
+@interface AZRecordOutline : NSView
+@end
+@implementation AZRecordOutline
+- (void)drawRect:(NSRect)dirty {
+    [[NSColor colorWithSRGBRed:.92 green:.27 blue:.34 alpha:.9] setFill];
+    NSFrameRectWithWidth(self.bounds,2);
+}
+@end
+void az_record_outline(Bounds r,bool active){
+    main_sync(^{
+        static NSPanel *outline=nil;
+        [outline orderOut:nil];
+        outline=nil;
+        if(!active)return;
+        CGFloat top=CGDisplayBounds(CGMainDisplayID()).size.height;
+        NSRect rect=NSMakeRect(r.x-2,top-r.y-r.h-2,r.w+4,r.h+4);
+        outline=[[NSPanel alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+        outline.level=NSStatusWindowLevel;
+        outline.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorStationary;
+        outline.ignoresMouseEvents=YES;
+        outline.hidesOnDeactivate=NO;
+        outline.opaque=NO;
+        outline.hasShadow=NO;
+        outline.backgroundColor=NSColor.clearColor;
+        outline.contentView=[[AZRecordOutline alloc] initWithFrame:NSMakeRect(0,0,rect.size.width,rect.size.height)];
+        [outline orderFrontRegardless];
+    });
 }

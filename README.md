@@ -2,7 +2,7 @@
 
 [产品官网](https://screen.azi36.com/) · [在线标注演示](https://screen.azi36.com/#try) · [桌面快捷键](https://screen.azi36.com/#keys)
 
-Windows 与 macOS 的本地截图、标注和贴图工具。当前源码已进入 **M4 长截图**。0.2.0 试用包对应 M0–M2。M3 和 M4 尚未打包，macOS 编译与真机验收待完成。
+Windows 与 macOS 的本地截图、标注、贴图、长截图和录屏工具。当前源码已进入 **M5 录屏**。0.2.0 试用包对应 M0–M2。M3–M5 尚未打包，macOS 编译与真机验收待完成。
 
 ![Az-Screen 工作台](docs/images/workbench.png)
 
@@ -25,7 +25,9 @@ Windows 与 macOS 的本地截图、标注和贴图工具。当前源码已进�
 | 选取当前屏幕，再选整个桌面 | 连按两次 `主键+A` |
 | 移动与精调 | 拖八个控制点调整边界，拖选区内部移动，按住空格临时平移。方向键移动 1 像素，Shift 加方向键移动 10 像素 |
 | 取色 | `C` 复制 HEX，`Shift+C` 复制 RGB。选区确定前取色会结束截图 |
-| 选择、矩形、椭圆、直线、箭头 | `V`、`R`、`I`、`G`、`A`。按 Shift 画正方形、圆或固定角度的线 |
+| 选择、矩形、椭圆、直线、箭头 | `V`、`R`、`I`、`F`、`A`。按 Shift 画正方形、圆或固定角度的线 |
+| 录制屏幕 | 框选后按 `G`，设置帧率、延迟和声音。点击录制或按 Enter 开始。工具栏有焦点时，空格暂停或继续，Enter 停止。切换到其他应用后可用截图全局快捷键停止 |
+| 回放与导出 | 拖动时间轴两端裁剪，空格播放或暂停，左右键逐帧定位。选择 MP4、GIF 或 WebP，主键加 S 另存，加 Shift 快速保存。主键加 C 保存并复制文件 |
 | 长截图 | 在一块显示器内框选滚动区，按 `L`，将鼠标移入选区滚动。可在预览旁切换横向。再按 `L` 暂停或继续，`A` 开关自动滚动 |
 | 长图裁剪与编辑 | `J` 设起点，`K` 设终点，主键加 Z 撤销上一段。`E` 完成并标注，`O` 识字，`Shift+C` 复制全文，`Esc` 返回原选区 |
 | 画笔、荧光笔、文字、序号 | `P`、`H`、`T`、`N`。编辑文字时回车换行，主键加回车提交，Esc 放弃，双击重新编辑 |
@@ -51,11 +53,12 @@ Windows 与 macOS 的本地截图、标注和贴图工具。当前源码已进�
 - 编辑稿独立保存在应用本地数据目录的 `library.sqlite3`，包含能撤销实色遮挡的底图。关闭后可恢复最近 8 张，重启后可用 `Ctrl+3` 逐张恢复。清空历史会保留编辑稿，在「贴图」页可以单独清除已关闭的恢复记录。
 - 热键、目录、外观、吸附、常用工具写入应用配置目录的 `settings.json`。画笔颜色与粗细在本地 WebView 中按工具保存。
 - 长截图请在选区旁给预览留出位置。超长图可分段查看和编辑，整图保存为原分辨率 PNG。超过整图复制预算时会让你选择保存整图或复制、贴出当前分段。分块保存的超长图不写入历史。
-- 见 [M4 长截图与回放验证](docs/m4.md)、[M3 使用与验收](docs/m3.md) 和 [M0–M2 验收记录](docs/m0-m2.md)。
+- 录屏默认 24 FPS，显示指针，系统声音和麦克风独立开关，默认关闭。普通录制停止后进入回放，快速录制直接保存 MP4。录屏草稿位于应用本地数据目录的 `recordings`，中断后可从工作台尝试恢复。
+- 见 [M5 录屏与回放验证](docs/m5.md)、[M4 长截图与回放验证](docs/m4.md)、[M3 使用与验收](docs/m3.md) 和 [M0–M2 验收记录](docs/m0-m2.md)。
 
 ## 开发与构建
 
-准备 Node.js 24、Rust stable 和平台工具。Windows 使用 MSVC、Windows SDK 与 WebView2，macOS 使用 macOS 14 或更新版本与带相应 SDK 的 Xcode。首次在 Mac 截图时按系统提示允许屏幕录制。
+准备 Node.js 24、Rust stable 和平台工具。Windows 使用 MSVC、Windows SDK 与 WebView2，macOS 使用 macOS 14 或更新版本与带相应 SDK 的 Xcode。首次在 Mac 截图时按系统提示允许屏幕录制。先运行 `npm ci` 下载与当前开发平台匹配的 `ffmpeg-static`，Rust 和 Tauri 共用这个本地编码器。首次安装依赖需要网络，录屏和导出在本机完成。
 
 ```sh
 npm ci
@@ -78,7 +81,7 @@ cargo clippy --locked --release --manifest-path src-tauri/Cargo.toml --lib --tes
 | macOS 应用 | `npm run tauri build -- --bundles app` |
 | macOS 磁盘映像 | `npm run tauri build -- --bundles dmg` |
 
-输出在 `src-tauri/target/release/` 及其 `bundle/` 子目录。仓库内的手动工作流可在两个平台分别检查构建。应用分发签名与公证尚未配置。
+Windows 使用独立 EXE 时请保留同目录的 `az-ffmpeg.exe`。输出在 `src-tauri/target/release/` 及其 `bundle/` 子目录。仓库内的手动工作流可在两个平台分别检查构建。应用分发签名与公证尚未配置。
 
 ## 源码导航
 
@@ -86,4 +89,5 @@ cargo clippy --locked --release --manifest-path src-tauri/Cargo.toml --lib --tes
 - [窗口与托盘](src-tauri/src/lib.rs) · [Windows](src-tauri/src/windows.rs) · [macOS](src-tauri/src/capture.m) · [保存与剪贴板](src-tauri/src/io.rs)
 - [控件定位](src-tauri/src/controls.rs) · [离线识字](src-tauri/src/ocr.rs) · [文字选择](src/Reader.tsx) · [文字与颜色贴图](src/Card.tsx) · [历史面板](src/Library.tsx) · [本地存储](src-tauri/src/archive.rs)
 - [长截图工具栏](src/ScrollCapture.tsx) · [长图编辑与分段识字](src/longImage.ts) · [采集和保存](src-tauri/src/scroll.rs) · [拼接器](src-tauri/src/stitch.rs)
+- [录制与回放](src/Recorder.tsx) · [录制状态和恢复](src-tauri/src/recorder/mod.rs) · [分轨音频](src-tauri/src/recorder/sound.rs) · [编码导出](src-tauri/src/recorder/encode.rs)
 - [原始开发方案](DEVELOPMENT_PLAN.md) · [源码调研](docs/source-study.md) · [验收规格](docs/acceptance.md)

@@ -435,3 +435,255 @@ fn native_scroll_window() {
         DestroyWindow(hwnd);
     }
 }
+
+// A hollow native popup paints only *outside* the recording. It never
+// receives focus or pointer input. Create/destroy it on the event loop.
+fn outline(owner: usize, r: Rect, active: bool) {
+    use windows::core::w;
+    thread_local! {static BORDER:std::cell::Cell<HWND>=const{std::cell::Cell::new(null_mut())};}
+    BORDER.with(|slot| unsafe {
+        let old = slot.replace(null_mut());
+        if !old.is_null() {
+            DestroyWindow(old);
+        }
+        if !active {
+            return;
+        }
+        let module = GetWindowLongPtrW(owner as HWND, GWLP_HINSTANCE) as HINSTANCE;
+        let class = w!("AzScreen.RecordOutline").as_ptr();
+        static CLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*CLASS.get_or_init(|| {
+            let brush = CreateSolidBrush(0x00504aea);
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: module,
+                hbrBackground: brush,
+                lpszClassName: class,
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                DeleteObject(brush);
+                return false;
+            }
+            true
+        }) {
+            return;
+        }
+        let full = Rect {
+            x: r.x - 2,
+            y: r.y - 2,
+            w: r.w + 4,
+            h: r.h + 4,
+        };
+        let border = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            class,
+            null(),
+            WS_POPUP,
+            full.x,
+            full.y,
+            full.w,
+            full.h,
+            owner as HWND,
+            null_mut(),
+            module,
+            null(),
+        );
+        if border.is_null() {
+            return;
+        }
+        if SetLayeredWindowAttributes(border, 0, 220, LWA_ALPHA) == 0
+            || reveal_region(border, full, r).is_err()
+        {
+            DestroyWindow(border);
+            return;
+        }
+        SetWindowPos(
+            border,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        slot.set(border);
+    })
+}
+// The floating controls stay interactive while GDI copies the live region.
+pub fn record_panel(w: &crate::View, area: Rect, dock: Rect, active: bool) -> Result<(), String> {
+    let hwnd = w.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+    unsafe {
+        if active {
+            if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0
+                && area.intersection(dock).is_some()
+            {
+                return Err("当前桌面无法隐藏录屏工具栏，请在选区上下留出位置".into());
+            }
+        } else {
+            SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        }
+    }
+    let owner = hwnd as usize;
+    w.run_on_main_thread(move || outline(owner, area, active))
+        .map_err(|e| e.to_string())?;
+    place(w, dock)?;
+    unsafe {
+        DwmFlush();
+    }
+    Ok(())
+}
+pub struct RecordSource {
+    dc: Surface,
+    bits: *const u8,
+    area: Rect,
+    cursor: bool,
+}
+impl RecordSource {
+    pub fn new(area: Rect, _fps: u32, cursor: bool, _audio: bool) -> Result<Self, String> {
+        pixel_len(area.w as usize, area.h as usize)?;
+        unsafe {
+            let mut dc = Surface {
+                screen: GetDC(null_mut()),
+                memory: null_mut(),
+                bitmap: null_mut(),
+                previous: null_mut(),
+            };
+            if dc.screen.is_null() {
+                return Err("无法访问录屏桌面".into());
+            }
+            dc.memory = CreateCompatibleDC(dc.screen);
+            if dc.memory.is_null() {
+                return Err("录屏设备不可用".into());
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: area.w,
+                    biHeight: -area.h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            dc.bitmap =
+                CreateDIBSection(dc.screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if dc.bitmap.is_null() || bits.is_null() {
+                return Err("无法分配录屏缓冲区".into());
+            }
+            dc.previous = SelectObject(dc.memory, dc.bitmap);
+            if dc.previous.is_null() {
+                return Err("无法准备录屏画面".into());
+            }
+            Ok(Self {
+                dc,
+                bits: bits.cast(),
+                area,
+                cursor,
+            })
+        }
+    }
+    pub fn frame(&mut self) -> Result<(usize, usize, &[u8]), String> {
+        self.copy_from(self.dc.screen)
+    }
+    fn copy_from(&mut self, source: HDC) -> Result<(usize, usize, &[u8]), String> {
+        let r = self.area;
+        let (w, h) = (r.w as usize, r.h as usize);
+        unsafe {
+            if BitBlt(
+                self.dc.memory,
+                0,
+                0,
+                r.w,
+                r.h,
+                source,
+                r.x,
+                r.y,
+                SRCCOPY | CAPTUREBLT,
+            ) == 0
+            {
+                return Err("录屏画面读取失败".into());
+            }
+            if self.cursor {
+                let mut info = CURSORINFO {
+                    cbSize: size_of::<CURSORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetCursorInfo(&mut info) != 0 && info.flags == CURSOR_SHOWING {
+                    let mut icon = ICONINFO::default();
+                    if GetIconInfo(info.hCursor, &mut icon) != 0 {
+                        DrawIconEx(
+                            self.dc.memory,
+                            info.ptScreenPos.x - r.x - icon.xHotspot as i32,
+                            info.ptScreenPos.y - r.y - icon.yHotspot as i32,
+                            info.hCursor,
+                            0,
+                            0,
+                            0,
+                            null_mut(),
+                            DI_NORMAL,
+                        );
+                        if !icon.hbmMask.is_null() {
+                            DeleteObject(icon.hbmMask);
+                        }
+                        if !icon.hbmColor.is_null() {
+                            DeleteObject(icon.hbmColor);
+                        }
+                    }
+                }
+            }
+            GdiFlush();
+            Ok((w, h, std::slice::from_raw_parts(self.bits, w * h * 4)))
+        }
+    }
+}
+
+#[test]
+#[ignore = "Windows GDI capture from a synthetic memory DC only"]
+fn recording_region_bgra() {
+    let canvas = RecordSource::new(
+        Rect {
+            x: 0,
+            y: 0,
+            w: 450,
+            h: 290,
+        },
+        24,
+        false,
+        false,
+    )
+    .unwrap();
+    let mut region = RecordSource::new(
+        Rect {
+            x: 13,
+            y: 21,
+            w: 321,
+            h: 181,
+        },
+        24,
+        false,
+        false,
+    )
+    .unwrap();
+    let input = canvas.dc.memory;
+    unsafe {
+        assert_ne!(PatBlt(input, 0, 0, 450, 290, WHITENESS), 0);
+        assert_ne!(SetPixelV(input, 13, 21, 0x00093177), 0);
+        assert_ne!(SetPixelV(input, 333, 201, 0x00d64428), 0);
+    }
+    let (width, height, raw) = region.copy_from(input).unwrap();
+    assert_eq!((width, height, raw.len()), (321, 181, 321 * 181 * 4));
+    assert_eq!(&raw[..3], &[9, 49, 119]);
+    assert_eq!(&raw[4..7], &[255, 255, 255]);
+    assert_eq!(&raw[raw.len() - 4..raw.len() - 1], &[214, 68, 40]);
+    let address = raw.as_ptr();
+    unsafe {
+        assert_ne!(PatBlt(input, 13, 21, 321, 181, BLACKNESS), 0);
+    }
+    let (_, _, next) = region.copy_from(input).unwrap();
+    assert_eq!(next.as_ptr(), address);
+    assert_eq!(&next[..3], &[0, 0, 0]);
+}

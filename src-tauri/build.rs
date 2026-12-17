@@ -41,11 +41,37 @@ fn main() {
             "Foundation",
             "Vision",
             "CoreMedia",
+            "AVFoundation",
+            "AudioToolbox",
             "CoreVideo",
             "ApplicationServices",
         ] {
             println!("cargo:rustc-link-lib=framework={f}");
         }
+    }
+    // Use the pinned host binary for both dev and the Tauri sidecar.
+    // Cross compilation needs a binary matching TARGET.
+    let target = std::env::var("TARGET").unwrap();
+    let suffix = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let source = std::path::PathBuf::from(format!("../node_modules/ffmpeg-static/ffmpeg{suffix}"));
+    let bin = std::path::PathBuf::from(format!("binaries/az-ffmpeg-{target}{suffix}"));
+    println!("cargo:rerun-if-changed={}", source.display());
+    if target == std::env::var("HOST").unwrap() {
+        let src = source
+            .metadata()
+            .expect("Run npm ci before compiling Az-Screen");
+        if bin.metadata().map_or(true, |old| {
+            old.len() != src.len() || old.modified().ok() < src.modified().ok()
+        }) {
+            std::fs::create_dir_all("binaries").unwrap();
+            std::fs::copy(source, bin).expect("stage recording sidecar");
+        }
+    } else {
+        assert!(bin.is_file(), "Supply the target's az-ffmpeg sidecar");
     }
     tauri_build::build()
 }
