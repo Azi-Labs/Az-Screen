@@ -193,6 +193,11 @@ fn apply(app: &AppHandle, change: &str, value: String, index: usize) -> Result<S
     }
     *st.prefs.lock().unwrap() = updated.clone();
     if change == "history" {
+        st.regions
+            .lock()
+            .unwrap()
+            .areas
+            .truncate(updated.history.limit);
         crate::archive::apply_policy(app)?;
     }
     Ok(updated)

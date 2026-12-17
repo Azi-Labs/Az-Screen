@@ -25,27 +25,33 @@ export function describe(error: unknown) {
 }
 export type Action = 'copy' | 'save' | 'quick' | 'pin'
 export type Line = Rect & { text: string; confidence?: number }
-export function output(
+// Reserve in click order, before PNG encoding, OCR, or video export can reorder two windows.
+export const reserveCopy = () => invoke<number>('reserve_copy').catch(() => 0)
+export async function output(
   scene: Scene,
   action: Action | 'record',
   at: Rect,
   canvas: HTMLCanvasElement,
   model?: PinModel,
+  pending?: Promise<number>,
 ) {
-  return packet(scene, action, at, canvas, model).then((body) => invoke<string>('publish', body))
+  const ticket = action === 'copy' ? await (pending ?? reserveCopy()) : undefined
+  return invoke<string>('publish', await packet(scene, action, at, canvas, model, ticket))
 }
 export function recognize(scene: Scene, at: Rect, canvas: HTMLCanvasElement, record = false) {
   return packet(scene, record ? 'record' : 'ocr', at, canvas).then((body) =>
     invoke<Line[]>('recognize', body),
   )
 }
-export const writeText = (id: number, value: string) => invoke('write_text', { id, value })
+export const writeText = async (id: number, value: string, pending = reserveCopy(), at?: Rect) =>
+  invoke('write_text', { id, value, ticket: await pending, at })
 async function packet(
   scene: Scene,
   action: Action | 'record' | 'ocr',
   at: Rect,
   canvas: HTMLCanvasElement,
   model?: PinModel,
+  ticket?: number,
 ) {
   const bounds = {
     x: Math.round(at.x),
@@ -56,6 +62,7 @@ async function packet(
   const meta = new TextEncoder().encode(
     JSON.stringify({
       id: scene.id,
+      ticket,
       action,
       at: bounds,
       long: scene.long,

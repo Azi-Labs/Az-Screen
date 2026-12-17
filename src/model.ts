@@ -15,6 +15,8 @@ export type Scene = {
   cardOpacity?: number
   model?: PinModel
   capture_ms: number
+  regions?: Rect[]
+  repeat?: boolean
 }
 export type Tool =
   | 'select'

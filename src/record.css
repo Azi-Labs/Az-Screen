@@ -435,11 +435,15 @@
   color: #ffb3ab;
 }
 .rec-recover {
-  bottom: 44px;
-  left: 50%;
-  transform: translateX(-50%);
-  max-width: 92vw;
-  width: max-content;
+  display: grid;
+  color: var(--ink);
+  background: var(--panel);
+  border-color: var(--edge);
+  position: static;
+  margin-top: 14px;
+  box-shadow: none;
+  padding: 8px 14px;
+  font-size: 13px;
 }
 @container (max-height:80px) {
   .rec-confirm > div {
@@ -482,4 +486,85 @@
 }
 .rec-fast progress {
   accent-color: #789aff;
+}
+
+.rec-draft-list {
+  max-height: min(42vh, 320px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.rec-recover button:not(.rec-primary, .rec-delete):enabled:hover {
+  background: var(--tint);
+  color: var(--brand);
+}
+.rec-draft-heading button[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.rec-draft-heading,
+.rec-draft-row,
+.rec-draft-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.rec-draft-row {
+  padding: 4px 3px;
+}
+.rec-draft-row + .rec-draft-row {
+  border-top: 1px solid var(--edge);
+  padding-top: 9px;
+  margin-top: 5px;
+}
+.rec-draft-row > div,
+.rec-draft-heading > strong {
+  flex: 1;
+}
+.rec-draft-heading > svg,
+.rec-draft-row > svg {
+  color: var(--brand);
+}
+.rec-draft-row small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-right: 6px;
+}
+.rec-draft-error {
+  max-width: 520px;
+  color: var(--brand);
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+.rec-recover .rec-delete {
+  color: #fff;
+  background: #d4324a;
+}
+.rec-recover .rec-delete:hover {
+  color: white;
+  background: #b62236;
+}
+.rec-retry b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@container (max-height:80px) {
+  .rec-confirm > div {
+    gap: 5px;
+  }
+  .rec-confirm .rec-red,
+  .rec-confirm button {
+    padding-inline: 7px;
+  }
+  .rec-confirm b {
+    margin-right: 3px;
+  }
+}
+@container (max-width:420px) {
+  .rec-confirm:not(.rec-retry) b {
+    display: none;
+  }
+  .rec-confirm > div {
+    gap: 3px;
+  }
 }

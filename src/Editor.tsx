@@ -219,7 +219,8 @@ export function Editor(props: Props) {
       void invoke('present', { id: s.scene.id })
         .then(() => {
           if (!s.pin) {
-            s.probe()
+            if (s.scene.repeat && !s.region) s.cycleRegion(false)
+            else s.probe()
             return
           }
           if (!s.scene.restored && props.prefs.history?.limit !== 0) {

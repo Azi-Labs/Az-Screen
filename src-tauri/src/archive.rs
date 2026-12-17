@@ -351,7 +351,12 @@ pub async fn history_thumb(app: AppHandle, id: i64) -> Result<tauri::ipc::Respon
  }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-pub async fn history_do(app: AppHandle, id: i64, kind: String) -> Result<(), String> {
+pub async fn history_do(
+    app: AppHandle,
+    id: i64,
+    kind: String,
+    ticket: Option<u64>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move||{
     let st=app.state::<Status>();
     match kind.as_str(){
@@ -365,6 +370,7 @@ pub async fn history_do(app: AppHandle, id: i64, kind: String) -> Result<(), Str
                 };
                 collect(c)
             })?;
+            if kind=="clear"{st.regions.lock().unwrap().areas.clear();}
             if kind=="retry"{wake(&app)}
             if kind=="forget"{st.closed.lock().unwrap().clear();let _=app.emit_to("main","pins",());}
             changed(&app);
@@ -375,8 +381,7 @@ pub async fn history_do(app: AppHandle, id: i64, kind: String) -> Result<(), Str
             if png.is_none()&&card.is_none(){return Err("图片数据缺失".into())}
             let image=png.as_deref().map(io::to_image).transpose()?;
             if kind=="copy"{
-                st.copy_seq.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
-                let _serial=st.copy_lock.lock().unwrap();
+                let _serial=st.clipboard.claim(ticket.unwrap_or_default())?;
                 return match image{
                  Some(img)=>io::copy(&img).map(|_|()),
                  None=>{let value=card.ok_or("没有可复制的内容")?;arboard::Clipboard::new().and_then(|mut c|c.set_text(value)).map_err(|_|"暂时无法复制".into())}

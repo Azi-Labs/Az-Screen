@@ -54,7 +54,7 @@ export function Card({ scene }: { scene: Scene }) {
       await writeText(id, content)
       tip('已复制')
     } catch (e) {
-      tip(e)
+      if (describe(e) !== 'expired') tip(e)
     }
   }
   useEvent('close-pin', close)

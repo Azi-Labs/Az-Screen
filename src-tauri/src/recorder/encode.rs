@@ -4,7 +4,7 @@ use super::{Board, Options, Result};
 use serde::Deserialize;
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::Ordering::SeqCst,
@@ -115,16 +115,28 @@ impl Drop for Writer {
 }
 
 pub fn preview(dir: &Path) -> Result<u64> {
+    super::space::preview(dir)?;
     let dest = dir.join(PREVIEW);
+    let tmp = tempfile::Builder::new()
+        .prefix("preview-")
+        .suffix(".mp4")
+        .tempfile_in(dir)
+        .map_err(|e| e.to_string())?;
     let mut child = encoder()?
         .args(["-protocol_whitelist", "file", "-i"])
         .arg(dir.join(VIDEO))
         .args(["-map", "0:v:0", "-c:v", "copy", "-movflags", "+faststart"])
-        .arg(&dest)
+        .arg(tmp.path())
         .spawn()
         .map_err(|e| e.to_string())?;
     let start = Instant::now();
-    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if !status.success() {
+                return Err("无法整理录制，请检查剩余空间或完整的视频分片".into());
+            }
+            break;
+        }
         if start.elapsed() > Duration::from_secs(90) {
             let _ = child.kill();
             let _ = child.wait();
@@ -132,11 +144,53 @@ pub fn preview(dir: &Path) -> Result<u64> {
         }
         thread::sleep(Duration::from_millis(30));
     }
+    let ms = duration(tmp.path())?;
+    tmp.persist(dest).map_err(|e| e.to_string())?;
+    Ok(ms)
+}
+pub(super) fn duration(dest: &Path) -> Result<u64> {
     // Our faststart output always places moov/mvhd directly after ftyp.
     let mut header = [0u8; 256];
-    File::open(dest)
-        .and_then(|mut f| f.read_exact(&mut header))
+    let mut input = File::open(dest).map_err(|_| "没有可回放的完整片段")?;
+    input
+        .read_exact(&mut header)
         .map_err(|_| "没有可回放的完整片段")?;
+    // faststart puts the index first. A partial/truncated file can still have
+    // mvhd, so also verify the media box actually fits on disk.
+    let len = input.metadata().map_err(|e| e.to_string())?.len();
+    let mut pos = 0u64;
+    let mut complete = false;
+    for _ in 0..16 {
+        let mut buf = [0u8; 8];
+        if input
+            .seek(SeekFrom::Start(pos))
+            .and_then(|_| input.read_exact(&mut buf))
+            .is_err()
+        {
+            break;
+        }
+        let mut span = u32::from_be_bytes(buf[..4].try_into().unwrap()) as u64;
+        let mut prefix = 8;
+        if span == 1 {
+            let mut big = [0; 8];
+            if input.read_exact(&mut big).is_err() {
+                break;
+            }
+            span = u64::from_be_bytes(big);
+            prefix = 16;
+        }
+        if span < prefix || span > len.saturating_sub(pos) {
+            break;
+        }
+        if &buf[4..] == b"mdat" {
+            complete = span > prefix;
+            break;
+        }
+        pos += span;
+    }
+    if !complete {
+        return Err("回放文件不完整，请从原始片段恢复".into());
+    }
     let i = header
         .windows(4)
         .position(|w| w == b"mvhd")
@@ -288,6 +342,8 @@ pub fn export(
         && edit.end == duration
         && edit.speed == 1.
         && quality == 2;
+    let preview = dir.join(PREVIEW);
+    super::space::output(folder, copy.then_some(preview.as_path()))?;
     if !copy {
         let fps = if edit.format == "mp4" {
             options.fps
@@ -466,6 +522,7 @@ mod tests {
         review(dir, &b).unwrap();
         let ms = b.snapshot().ms;
         assert!(ms.abs_diff(3000) < 50, "time {ms}");
+        assert_eq!(crate::recorder::drafts::cached_preview(dir), Some(ms));
         let samples = |path: &Path| {
             encoder()
                 .unwrap()
@@ -480,11 +537,14 @@ mod tests {
         for (name, kind, speed, quality) in [
             ("quick", "mp4", 1., 2),
             ("cut", "mp4", 2., 1),
+            ("edge", "mp4", 1., 1),
             ("anim", "gif", 1., 0),
             ("loop", "webp", 1., 1),
         ] {
             let (start, end) = if name == "quick" {
                 (0, ms)
+            } else if name == "edge" {
+                (1200, 1300)
             } else {
                 (1000, 2600)
             };
@@ -573,6 +633,14 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
         // Simulate a crash before the next fragment and before the final index.
         let raw = std::fs::read(dir.join(VIDEO)).unwrap();
+        // A failed repair must not replace an already playable preview.
+        let previous = std::fs::read(dir.join(PREVIEW)).unwrap();
+        let broken = dir.join("broken.mp4");
+        std::fs::write(&broken, &previous[..previous.len() - 1]).unwrap();
+        assert!(duration(&broken).is_err());
+        std::fs::write(dir.join(VIDEO), b"incomplete").unwrap();
+        assert!(review(dir, &b).is_err());
+        assert_eq!(std::fs::read(dir.join(PREVIEW)).unwrap(), previous);
         let last = raw.windows(4).rposition(|w| w == b"moof").unwrap();
         std::fs::write(dir.join(VIDEO), &raw[..last - 4]).unwrap();
         review(dir, &b).unwrap();

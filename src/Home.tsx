@@ -52,6 +52,7 @@ function Keys({ value }: { value: string }) {
   )
 }
 export function Home() {
+  const [draftHost, mountDrafts] = useState<HTMLDivElement | null>(null)
   const [page, go] = useState(0),
     [prefs, set] = useState<Settings>(),
     [pins, list] = useState<PinList>({ items: [], closed: 0 }),
@@ -161,7 +162,7 @@ export function Home() {
             <section className="hero">
               <div>
                 <h1>截图与贴图</h1>
-                <p>截取屏幕，随手标注，贴在桌面上对照。</p>
+                <p>进入截图后按 R，重选上次区域。</p>
                 <div className="primary-row">
                   <button className="primary" onClick={() => action('capture')}>
                     <Scan />
@@ -201,6 +202,7 @@ export function Home() {
                 <ChevronRight />
               </button>
             </section>
+            <div ref={mountDrafts} />
             <div className="sub">
               <h2>常用操作</h2>
               <button className="link" onClick={() => go(3)}>
@@ -399,9 +401,9 @@ export function Home() {
           </span>
         )}
         <span className="split" />
-        M5 · 开发版
+        M6 · 开发版
       </footer>
-      <Recovery />
+      <Recovery host={draftHost} />
       {message && (
         <div className="toast" role="status">
           {message}

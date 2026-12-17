@@ -131,6 +131,7 @@ pub fn save_path(app: &AppHandle, prompt: bool) -> Result<Option<(PathBuf, bool)
 pub struct Output {
     pub id: u64,
     pub action: String,
+    pub ticket: Option<u64>,
     #[serde(default)]
     pub long: bool,
     #[serde(default)]

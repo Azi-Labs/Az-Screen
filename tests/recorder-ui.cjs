@@ -60,7 +60,23 @@ function install() {
         { at: 1600, label: 'Tab', shortcut: false },
       ]
     if (key === 'recording_brush') return null
+    if (key === 'recording_drafts')
+      return (
+        window.drafts ??
+        (window.recover
+          ? [{ id: 'legacy', ms: 3000, bytes: 150000, created: 1700000000000, usable: true }]
+          : [])
+      )
     if (key === 'recording_recover') {
+      if (window.drafts) {
+        const draft = window.drafts.find((d) => d.id === p.id)
+        if (!draft) throw '录屏草稿已更新'
+        if (p.kind === 'discard') {
+          window.drafts = window.drafts.filter((d) => d.id !== p.id)
+          return null
+        }
+        window.recover = { ms: draft.ms, options: { fps: 24, audio: [false, false], quick: false } }
+      }
       if (!window.recover) return null
       if (p.kind === 'discard') {
         window.recover = false
@@ -99,7 +115,7 @@ function install() {
         current.phase = 'review'
         current.ms = 3000
       }
-      if (p.kind === 'close') {
+      if (['close', 'keep', 'keep-quit', 'close-quit'].includes(p.kind)) {
         current = null
         window.recover = false
         return null
@@ -123,7 +139,10 @@ function install() {
         window.failExport = false
         throw '磁盘空间不足'
       }
-      return 'Pictures / Az-Screen / take.' + p.edit.format
+      return {
+        path: 'Pictures / Az-Screen / take.' + p.edit.format,
+        message: p.mode === 'copy' ? '已复制文件' : '已保存',
+      }
     }
   }
 }
@@ -495,10 +514,12 @@ async function test({ page, scene, shot, drag, event, button, output }) {
   await home.getByText('恢复的录制').waitFor()
   await home.waitForFunction(() => document.querySelector('video')?.readyState >= 2)
   await shot(home, 'record-recover')
+
   await home.keyboard.press('Escape')
   await button(home, '放弃')
   await home.locator('.rec-root').waitFor({ state: 'detached' })
   await home.close()
+  await require('./stability-ui.cjs').test({ page, scene, drag, button, event, shot, make, attach })
   console.log(
     'PASS recording / countdown / pause / global control / playback / trim / mix / cancel / retry / quick MP4 / retake / recover',
   )

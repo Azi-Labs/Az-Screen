@@ -475,6 +475,9 @@ pub async fn scroll_op(
             return Ok(Value::Null);
         }
         r.op(&kind, edges.unwrap_or_default(), &st, &window)?;
+        if kind == "finish" && r.source.is_none() {
+            st.remember_area(id, r.area);
+        }
         Ok(r.status())
     })
     .await

@@ -33,7 +33,7 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    menu::MenuBuilder,
+    menu::{MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow as View, WebviewWindowBuilder,
 };
@@ -50,14 +50,49 @@ struct Status {
     prefs: Mutex<Settings>,
     changing: Mutex<()>,
     capture_lock: Mutex<()>,
+    regions: Mutex<geometry::Regions>,
     scroll: Mutex<Option<scroll::Run>>,
     recording: Mutex<Option<recorder::Run>>,
     cameras: Mutex<recorder::camera::Cameras>,
     scroll_stop: std::sync::atomic::AtomicBool,
-    copy_lock: Mutex<()>,
-    copy_seq: AtomicU64,
+    clipboard: ClipboardOrder,
     pending: Mutex<HashMap<u64, std::sync::mpsc::SyncSender<()>>>,
 }
+#[derive(Default)]
+struct ClipboardOrder {
+    sequence: AtomicU64,
+    writer: Mutex<()>,
+}
+impl ClipboardOrder {
+    fn reserve(&self) -> u64 {
+        self.sequence.fetch_add(1, SeqCst) + 1
+    }
+    fn claim(&self, ticket: u64) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        if ticket == 0 {
+            return Err("无法开始复制，请重试".into());
+        }
+        let guard = self.writer.lock().unwrap();
+        if ticket != self.sequence.load(SeqCst) {
+            return Err("expired".into());
+        }
+        Ok(guard)
+    }
+}
+#[tauri::command]
+fn reserve_copy(state: State<'_, Status>) -> u64 {
+    state.clipboard.reserve()
+}
+
+#[test]
+fn a_late_encoder_cannot_replace_a_newer_copy() {
+    let clipboard = ClipboardOrder::default();
+    let a = clipboard.reserve();
+    let b = clipboard.reserve();
+    assert!(clipboard.claim(b).is_ok());
+    assert!(clipboard.claim(a).is_err());
+    assert!(clipboard.claim(0).is_err());
+}
+
 impl Status {
     fn next(&self) -> u64 {
         self.seq.fetch_add(1, SeqCst) + 1
@@ -76,6 +111,13 @@ impl Status {
             Ok(())
         } else {
             Err("expired".into())
+        }
+    }
+    fn remember_area(&self, id: u64, area: Rect) {
+        let limit = self.prefs.lock().unwrap().history.limit;
+        let scenes = self.scenes.lock().unwrap();
+        if let Some(s) = scenes.get("shot").filter(|s| s.id == id) {
+            self.regions.lock().unwrap().push(s, area, limit)
         }
     }
     fn remember(&self, scene: Scene) {
@@ -131,7 +173,7 @@ fn overlay(app: &AppHandle, label: &str, pin: bool) -> tauri::Result<View> {
         .visible_on_all_workspaces(true)
         .build()
 }
-fn begin(app: &AppHandle, id: u64, delay: bool) -> Result<(), String> {
+fn begin(app: &AppHandle, id: u64, delay: bool, repeat: bool) -> Result<(), String> {
     let st = app.state::<Status>();
     let _guard = st.capture_lock.lock().unwrap();
     if st.active.load(SeqCst) != id {
@@ -170,7 +212,9 @@ fn begin(app: &AppHandle, id: u64, delay: bool) -> Result<(), String> {
     if st.active.load(SeqCst) != id {
         return Ok(());
     }
-    let scene = Scene::snapshot(id)?;
+    let mut scene = Scene::snapshot(id)?;
+    st.regions.lock().unwrap().restore(&mut scene);
+    scene.repeat = repeat;
     if st.active.load(SeqCst) != id {
         return Ok(());
     }
@@ -245,12 +289,14 @@ fn launch(app: &AppHandle, action: String) {
     let app = app.clone();
     let st = app.state::<Status>();
     let id = st.next();
-    if matches!(action.as_str(), "capture" | "delay") {
+    if matches!(action.as_str(), "capture" | "delay" | "repeat") {
         st.active.store(id, SeqCst);
     }
     thread::spawn(move || {
         let result = match action.as_str() {
-            "capture" | "delay" => begin(&app, id, action == "delay"),
+            "capture" | "delay" | "repeat" => {
+                begin(&app, id, action == "delay", action == "repeat")
+            }
             "paste" => io::from_clipboard(id).and_then(|s| pin(&app, s)),
             "restore" => {
                 let st = app.state::<Status>();
@@ -536,11 +582,6 @@ async fn publish(
     let (packet, png) = io::packet(raw)?;
     let state = app.state::<Status>();
     state.check(&window, packet.id)?;
-    let ticket = if packet.action == "copy" {
-        state.copy_seq.fetch_add(1, SeqCst) + 1
-    } else {
-        0
-    };
     let png = png.to_vec();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Status>();
@@ -551,10 +592,7 @@ async fn publish(
                 if smoke::on() {
                     smoke::copied(&image);
                 }
-                let _serial = state.copy_lock.lock().unwrap();
-                if ticket != state.copy_seq.load(SeqCst) {
-                    return Err("expired".into());
-                }
+                let _serial = state.clipboard.claim(packet.ticket.unwrap_or_default())?;
                 state.check(&window, packet.id)?;
                 io::copy(&image)
             }
@@ -608,7 +646,11 @@ async fn publish(
             "record" if window.label().starts_with("pin-") => Ok("已贴图".into()),
             _ => Err("未知操作".into()),
         };
-        if result.as_ref().is_ok_and(|msg| !msg.is_empty()) && packet.action != "pin" {
+        let published = result.as_ref().is_ok_and(|msg| !msg.is_empty());
+        if published && window.label() == "shot" && !packet.long {
+            state.remember_area(packet.id, packet.at)
+        }
+        if published && packet.action != "pin" {
             let kind = match packet.action.as_str() {
                 "quick" => "save",
                 "record" => "pin",
@@ -643,25 +685,28 @@ fn record_card(window: View, app: AppHandle, id: u64, color: bool) -> Result<(),
 #[tauri::command]
 fn write_text(
     window: View,
+    ticket: u64,
+    at: Option<Rect>,
     state: State<'_, Status>,
     id: u64,
     value: String,
 ) -> Result<(), String> {
     state.check(&window, id)?;
     io::validate_text(&value)?;
-    let ticket = state.copy_seq.fetch_add(1, SeqCst) + 1;
-    let _serial = state.copy_lock.lock().unwrap();
+    let _serial = state.clipboard.claim(ticket)?;
     state.check(&window, id)?;
-    if ticket != state.copy_seq.load(SeqCst) {
-        return Err("expired".into());
-    }
     arboard::Clipboard::new()
         .and_then(|mut c| c.set_text(value))
-        .map_err(|_| "暂时无法复制文字".into())
+        .map_err(|_| "暂时无法复制文字".to_string())?;
+    if let Some(area) = at.filter(|_| window.label() == "shot") {
+        state.remember_area(id, area);
+    }
+    Ok(())
 }
 #[tauri::command]
 fn copy_color(
     window: View,
+    ticket: u64,
     state: State<'_, Status>,
     id: u64,
     value: String,
@@ -670,18 +715,57 @@ fn copy_color(
     if value.len() > 40 {
         return Err("颜色无效".into());
     }
-    state.copy_seq.fetch_add(1, SeqCst);
-    let _serial = state.copy_lock.lock().unwrap();
+    let _serial = state.clipboard.claim(ticket)?;
+    state.check(&window, id)?;
     arboard::Clipboard::new()
         .and_then(|mut c| c.set_text(value))
         .map_err(|e| e.to_string())
 }
+struct RecordingMenu {
+    pause: MenuItem<tauri::Wry>,
+    stop: MenuItem<tauri::Wry>,
+    mode: std::sync::atomic::AtomicU8,
+}
+fn sync_record_menu(app: &AppHandle, phase: &str) {
+    let Some(items) = app.try_state::<RecordingMenu>() else {
+        return;
+    };
+    let mode = match phase {
+        "recording" => 1,
+        "paused" => 2,
+        "countdown" | "starting" => 3,
+        _ => 0,
+    };
+    if items.mode.swap(mode, SeqCst) == mode {
+        return;
+    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let menu = a.state::<RecordingMenu>();
+        let mode = menu.mode.load(SeqCst);
+        let _ = menu.pause.set_text(if mode == 2 {
+            "继续录屏"
+        } else {
+            "暂停录屏"
+        });
+        let _ = menu.pause.set_enabled(matches!(mode, 1 | 2));
+        let _ = menu.stop.set_text(if mode == 3 {
+            "取消录屏"
+        } else {
+            "停止录屏"
+        });
+        let _ = menu.stop.set_enabled(mode != 0);
+    });
+}
 fn tray(app: &AppHandle) -> tauri::Result<()> {
+    let pause = MenuItem::with_id(app, "record-pause", "暂停录屏", false, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "record-stop", "停止录屏", false, None::<&str>)?;
     let menu = MenuBuilder::new(app)
         .text("capture", "截图")
+        .text("repeat", "重截上次区域")
         .text("delay", "3 秒后截图")
-        .text("record-pause", "暂停 / 继续录屏")
-        .text("record-stop", "停止录屏")
+        .item(&pause)
+        .item(&stop)
         .text("paste", "从剪贴板贴图")
         .separator()
         .text("restore", "恢复最近关闭的贴图")
@@ -690,6 +774,11 @@ fn tray(app: &AppHandle) -> tauri::Result<()> {
         .text("home", "打开 Az-Screen")
         .text("quit", "退出")
         .build()?;
+    app.manage(RecordingMenu {
+        pause,
+        stop,
+        mode: Default::default(),
+    });
     TrayIconBuilder::with_id("azscreen")
         .icon(app.default_window_icon().unwrap().clone())
         .tooltip("Az-Screen · 截图与贴图")
@@ -775,6 +864,7 @@ pub fn run() {
             recorder::keys::recording_key_access,
             recorder::recording_begin,
             recorder::recording_op,
+            recorder::recording_drafts,
             recorder::recording_recover,
             recorder::recording_export,
             scroll::scroll_start,
@@ -789,6 +879,7 @@ pub fn run() {
             archive::history_list,
             archive::history_thumb,
             archive::history_do,
+            reserve_copy,
             write_text,
             record_card,
             copy_color

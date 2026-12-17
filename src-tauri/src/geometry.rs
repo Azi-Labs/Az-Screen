@@ -98,6 +98,9 @@ pub struct Scene {
     #[serde(skip)]
     pub key: String,
     pub capture_ms: u128,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<Rect>,
+    pub repeat: bool,
 }
 impl Scene {
     pub fn snapshot(id: u64) -> Result<Self, String> {
@@ -117,6 +120,8 @@ impl Scene {
             card: None,
             restored: false,
             key: String::new(),
+            regions: vec![],
+            repeat: false,
             capture_ms: start.elapsed().as_millis(),
         })
     }
@@ -133,6 +138,8 @@ impl Scene {
             card: Some(value),
             restored: false,
             key: String::new(),
+            regions: vec![],
+            repeat: false,
             capture_ms: 0,
         }
     }
@@ -150,13 +157,78 @@ impl Scene {
             card: None,
             restored: false,
             key: String::new(),
+            regions: vec![],
+            repeat: false,
             capture_ms: 0,
         }
+    }
+}
+// Coordinates only. Positions from a different monitor layout or backing scale
+// must never silently select another part of the desktop.
+#[derive(Default)]
+pub struct Regions {
+    layout: Vec<(Rect, usize, usize)>,
+    pub areas: Vec<Rect>,
+}
+impl Regions {
+    fn sync(&mut self, scene: &Scene) {
+        let mut layout: Vec<_> = scene
+            .tiles
+            .iter()
+            .map(|t| (t.bounds, t.width, t.height))
+            .collect();
+        layout.sort_by_key(|(r, w, h)| (r.x, r.y, r.w, r.h, *w, *h));
+        if self.layout != layout {
+            self.layout = layout;
+            self.areas.clear();
+        }
+    }
+    pub fn restore(&mut self, scene: &mut Scene) {
+        self.sync(scene);
+        scene.regions.clone_from(&self.areas);
+    }
+    pub fn push(&mut self, scene: &Scene, area: Rect, limit: usize) {
+        if scene.pin
+            || scene.bounds.intersection(area) != Some(area)
+            || !scene
+                .displays
+                .iter()
+                .any(|d| d.intersection(area).is_some())
+        {
+            return;
+        }
+        self.sync(scene);
+        self.areas.retain(|r| *r != area);
+        self.areas.insert(0, area);
+        self.areas.truncate(limit.min(100));
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn regions_are_distinct_bounded_and_reset_on_scale_changes() {
+        let r = Rect {
+            x: -20,
+            y: 0,
+            w: 20,
+            h: 10,
+        };
+        let mut scene = Scene::pin(1, Tile::new(r, 20, 10, vec![0; 800]).unwrap(), None);
+        scene.pin = false;
+        let mut regions = Regions::default();
+        for w in [2, 4, 7, 4] {
+            regions.push(&scene, Rect { w, ..r }, 2);
+        }
+        regions.push(&scene, Rect { x: 200, ..r }, 2);
+        regions.restore(&mut scene);
+        assert_eq!(scene.regions, vec![Rect { w: 4, ..r }, Rect { w: 7, ..r }]);
+        scene.tiles[0].width = 40;
+        regions.restore(&mut scene);
+        assert!(scene.regions.is_empty());
+        regions.push(&scene, r, 0);
+        assert!(regions.areas.is_empty());
+    }
     #[test]
     fn negative_origin() {
         let a = Rect {

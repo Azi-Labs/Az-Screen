@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { createPortal } from 'react-dom'
 import {
   ChevronDown,
   Copy,
@@ -24,7 +25,7 @@ import {
   X,
 } from 'lucide-react'
 import { clamp, type Rect } from './model'
-import { command, describe, mac, useEvent, win } from './bridge'
+import { command, describe, mac, reserveCopy, useEvent, win } from './bridge'
 import type { Session } from './session'
 import './record.css'
 import { CameraImage, CameraPanel, useCameras } from './Camera'
@@ -398,8 +399,9 @@ function Player({
   }, [playing, edit])
   function trim(start: number, end: number, first: boolean) {
     player.current?.pause()
-    const a = clamp(Math.round(start), 0, end - minimum),
-      b = clamp(Math.round(end), a + minimum, total)
+    // A drag only changes its own endpoint, even after crossing the other thumb.
+    const a = first ? clamp(Math.round(start), 0, edit.end - minimum) : edit.start,
+      b = first ? edit.end : clamp(Math.round(end), edit.start + minimum, total)
     change({ start: a, end: b })
     const at = first ? a : Math.max(a, b - 40)
     if (player.current) player.current.currentTime = at / 1000
@@ -685,6 +687,8 @@ export function Recorder({
   const [error, fail] = useState(''),
     [saved, success] = useState('')
   const [ask, question] = useState<Ask>()
+  const [stalled, stall] = useState('')
+  const resumeOnCancel = useRef(false)
   const camera = useCameras(s?.scene.id, fail)
   const [brush, paint] = useState<Brush | null>(null)
   const lastBrush = useRef(firstBrush)
@@ -742,26 +746,44 @@ export function Recorder({
     if (v.phase === 'review') setEdit((prev) => prev ?? defaults(v))
   }
   useEffect(() => {
-    if (!info || busy || phase === 'failed' || (phase === 'review' && !saving)) return
+    if (!info || busy || stalled || phase === 'failed' || (phase === 'review' && !saving)) return
     let active = true,
       timeout = 0
     const epoch = sequence.current
+    let misses = 0,
+      deadline = 0
     async function poll() {
       try {
-        const result = await request('status')
+        const result = await Promise.race([
+          request('status'),
+          new Promise<never>((_, reject) => {
+            deadline = window.setTimeout(() => reject(Error('状态查询超时')), 2500)
+          }),
+        ])
         if (!active || sequence.current !== epoch) return
+        misses = 0
         accept(result)
         timeout = window.setTimeout(poll, 150)
       } catch (e) {
-        if (active) fail(describe(e))
+        if (!active || sequence.current !== epoch) return
+        if (describe(e) === 'expired') {
+          onClose()
+          return
+        }
+        if (++misses < 4) timeout = window.setTimeout(poll, 150 * 2 ** (misses - 1))
+        else if (!saving) stall(describe(e) || '状态查询失败')
+        else timeout = window.setTimeout(poll, 1200)
+      } finally {
+        clearTimeout(deadline)
       }
     }
     timeout = window.setTimeout(poll, 120)
     return () => {
       active = false
       clearTimeout(timeout)
+      clearTimeout(deadline)
     }
-  }, [phase, info?.token, busy, saving, sequence.current])
+  }, [phase, info?.token, busy, saving, stalled, sequence.current])
   async function begin(retake = false) {
     if (!s || busy || camera.busy) return
     paint(null)
@@ -805,7 +827,7 @@ export function Recorder({
       wait(false)
     }
   }
-  async function close(retake = false, keep = false, savedTake = false) {
+  async function close(retake = false, keep = false, savedTake = false, quit = false) {
     if (!info) {
       onClose()
       return
@@ -814,7 +836,8 @@ export function Recorder({
     wait(true)
     fail('')
     try {
-      await request(keep ? 'keep' : 'close')
+      await request((keep ? 'keep' : 'close') + (quit ? '-quit' : ''))
+      stall('')
       question(undefined)
       update(undefined)
       setEdit(undefined)
@@ -826,10 +849,21 @@ export function Recorder({
       onClose()
       if (s && savedTake) await s.close()
     } catch (e) {
+      if (describe(e) === 'expired') {
+        onClose()
+        return
+      }
+      if (stalled) stall(describe(e) + ' · Esc 可选择放弃')
+      question(undefined)
       fail(describe(e))
     } finally {
       wait(false)
     }
+  }
+  function dismissPrompt() {
+    question(undefined)
+    if (resumeOnCancel.current && phase === 'paused') void control('resume')
+    resumeOnCancel.current = false
   }
   function confirm(what: Ask) {
     if (busy || saving) return
@@ -837,18 +871,27 @@ export function Recorder({
       onClose()
       return
     }
+    const quit = what === 'quit'
+    if (stalled) {
+      if (quit) question('quit')
+      return
+    }
     if (phase === 'countdown' || phase === 'starting') {
-      void close()
+      void close(false, false, false, quit)
       return
     }
-    if (phase === 'failed') {
-      void close(false, true)
+    if (phase === 'failed' && quit) {
+      question(what)
       return
     }
-    if (phase === 'stopping') return
-    if (phase === 'recording') void control('pause')
+    if (phase === 'failed' || phase === 'stopping') {
+      if (quit || phase === 'failed') void close(false, true, false, quit)
+      return
+    }
+    resumeOnCancel.current = phase === 'recording'
+    if (resumeOnCancel.current) void control('pause')
     if (saved && what !== 'retake') {
-      void close(false, false, true)
+      void close(false, false, true, quit)
       return
     }
     question(what)
@@ -858,9 +901,15 @@ export function Recorder({
     fail('')
     exporting(true)
     try {
-      const path = await invoke<string>('recording_export', { token: info.token, mode, edit })
-      if (path) {
-        success((mode === 'copy' ? '已复制文件 · ' : '已保存 · ') + path)
+      const ticket = mode === 'copy' ? await reserveCopy() : undefined
+      const receipt = await invoke<{ path: string; message: string } | null>('recording_export', {
+        token: info.token,
+        mode,
+        edit,
+        ticket,
+      })
+      if (receipt) {
+        success(receipt.message + ' · ' + receipt.path)
         if (fast) {
           await close(false, false, true)
           return
@@ -888,10 +937,16 @@ export function Recorder({
     }
   }, [phase, info?.options.quick, edit, busy])
   useEvent<string>('record-control', (kind) => {
-    if (ask || busy || saving) return
+    if (ask || busy) return
+    if (saving) {
+      if (kind === 'quit') fail('正在导出，完成或取消导出后即可退出')
+      return
+    }
     if (kind === 'quit') confirm('quit')
-    else if (kind === 'record-pause' && live) void control(phase === 'paused' ? 'resume' : 'pause')
-    else if (live) void control('stop')
+    else if (stalled) return
+    else if (kind === 'record-pause') {
+      if (live) void control(phase === 'paused' ? 'resume' : 'pause')
+    } else if (live) void control('stop')
     else if (incoming) void close()
   })
   useEvent('close-pin', () => confirm('discard'))
@@ -900,8 +955,16 @@ export function Recorder({
       if (e.repeat || e.isComposing || busy) return
       const k = e.key.toLowerCase(),
         mod = e.ctrlKey || e.metaKey
+      if (stalled && !ask) {
+        if (k === 'escape') {
+          question('discard')
+          e.preventDefault()
+          e.stopImmediatePropagation()
+        }
+        return
+      }
       if (k === 'escape') {
-        if (ask) question(undefined)
+        if (ask) dismissPrompt()
         else if (live && brush) void setBrush(null)
         else if (!info && camera.panel) camera.show(false)
         else if (saving) void control('cancel')
@@ -947,7 +1010,26 @@ export function Recorder({
   return (
     <div className="rec-root" data-full={fullscreen}>
       <div className="rec-shell" style={fullscreen ? place(v) : undefined}>
-        {fast ? (
+        {stalled && !ask ? (
+          <div className="rec-confirm rec-retry" role="alert">
+            <div>
+              <b title={stalled}>{error || '录制状态同步失败'}</b>
+              <button
+                className="rec-primary"
+                disabled={busy}
+                onClick={() => {
+                  fail('')
+                  stall('')
+                }}
+              >
+                重试
+              </button>
+              <button disabled={busy} onClick={() => close(false, true)}>
+                保留草稿并返回
+              </button>
+            </div>
+          </div>
+        ) : fast ? (
           <div className="rec-fast">
             <Film />
             <strong>正在保存 MP4</strong>
@@ -1088,19 +1170,38 @@ export function Recorder({
                 {ask === 'retake'
                   ? '丢弃当前内容并重新录制？'
                   : ask === 'quit'
-                    ? '退出前请先处理当前录制'
+                    ? '退出 Az-Screen？'
                     : '放弃这段录制？'}
               </b>
-              <button disabled={busy} onClick={() => question(undefined)}>
+              <button disabled={busy} onClick={dismissPrompt}>
                 取消
               </button>
-              {reviewing && (
-                <button disabled={busy} onClick={() => close(false, true)}>
-                  保留草稿
+              {live && !stalled && ask === 'quit' && (
+                <button
+                  disabled={busy}
+                  onClick={() => {
+                    question(undefined)
+                    void control('stop')
+                  }}
+                >
+                  停止并回放
                 </button>
               )}
-              <button disabled={busy} className="rec-red" onClick={() => close(ask === 'retake')}>
-                {ask === 'retake' ? '重新录制' : '放弃'}
+              {(reviewing || ((live || failed || stalled) && ask === 'quit')) && (
+                <button
+                  disabled={busy}
+                  className="rec-primary"
+                  onClick={() => close(false, true, false, ask === 'quit')}
+                >
+                  {ask === 'quit' ? '保留草稿退出' : '保留草稿'}
+                </button>
+              )}
+              <button
+                disabled={busy}
+                className="rec-red"
+                onClick={() => close(ask === 'retake', false, false, ask === 'quit')}
+              >
+                {ask === 'retake' ? '重新录制' : ask === 'quit' ? '放弃退出' : '放弃'}
               </button>
             </div>
           </div>
@@ -1109,61 +1210,135 @@ export function Recorder({
     </div>
   )
 }
-export function Recovery() {
-  const [available, show] = useState(false),
-    [confirm, ask] = useState(false)
-  const [info, set] = useState<Info>(),
-    [error, fail] = useState(''),
-    [busy, wait] = useState(false)
-  const command = (kind: string) => invoke<Info | null>('recording_recover', { kind })
-  const refresh = () => {
-    void command('check')
-      .then((v) => show(!!v))
-      .catch(() => {})
-  }
+type Draft = { id: string; created: number; ms: number | null; bytes: number; usable: boolean }
+function draftDetails(d: Draft) {
+  const when = new Date(d.created).toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
+  const size = d.bytes / 1024 ** 2
+  return [
+    when,
+    !d.usable ? '没有视频分片' : d.ms ? time(d.ms, true) : '待整理',
+    size >= 1024 ? (size / 1024).toFixed(2) + ' GB' : size.toFixed(1) + ' MB',
+  ].join(' · ')
+}
+export function Recovery({ host }: { host: HTMLDivElement | null }) {
+  const [drafts, list] = useState<Draft[]>([])
+  const [confirm, ask] = useState<string>()
+  const [expanded, expand] = useState(false)
+  const [info, set] = useState<Info>()
+  const [error, fail] = useState('')
+  const [busy, wait] = useState(false)
+  const revision = useRef(0)
   useEffect(() => {
+    if (info || busy) return
+    const refresh = () => {
+      const epoch = ++revision.current
+      void invoke<Draft[]>('recording_drafts')
+        .then((rows) => {
+          if (epoch !== revision.current) return
+          list(rows)
+          ask(undefined)
+          if (rows.length < 2) expand(false)
+        })
+        .catch((e) => {
+          if (epoch === revision.current) fail(describe(e))
+        })
+    }
     refresh()
     window.addEventListener('focus', refresh)
-    return () => window.removeEventListener('focus', refresh)
-  }, [])
-  async function act(kind: string) {
+    return () => {
+      ++revision.current
+      window.removeEventListener('focus', refresh)
+    }
+  }, [info, busy])
+  async function act(kind: 'discard' | 'open', draft: Draft) {
+    if (busy || (kind === 'discard' && confirm !== draft.id)) return
+    ++revision.current
     wait(true)
     fail('')
+    ask(undefined)
     try {
-      const v = await command(kind)
-      ask(false)
+      const v = await invoke<Info | null>('recording_recover', { kind, id: draft.id })
       if (v) set(v)
-      else refresh()
     } catch (e) {
       fail(describe(e))
     } finally {
       wait(false)
     }
   }
-  if (info)
-    return (
-      <Recorder
-        recovered={info}
-        onClose={() => {
-          set(undefined)
-          refresh()
-        }}
-      />
-    )
-  return available ? (
-    <div className="rec-recover">
-      <Film />
-      <span>{error || (confirm ? '删除这份录屏草稿？' : '有一份未保存的录屏')}</span>
-      <button disabled={busy} onClick={() => ask(!confirm)}>
-        {confirm ? '取消' : '丢弃'}
-      </button>
-      <button
-        disabled={busy}
-        className="rec-primary"
-        onClick={() => act(confirm ? 'discard' : 'open')}
-      >
-        {busy ? '处理中…' : confirm ? '确认删除' : '恢复录制'}
-      </button>
-    </div>
-  ) : null
+  if (info) return <Recorder recovered={info} onClose={() => set(undefined)} />
+  const many = drafts.length > 1
+  if (!host || (!drafts.length && !error)) return null
+  return createPortal(
+    <div
+      className="rec-recover"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          if (confirm) ask(undefined)
+          else expand(false)
+        }
+      }}
+    >
+      {many && (
+        <div className="rec-draft-heading">
+          <Film size={16} />
+          <strong>{drafts.length} 份录屏草稿</strong>
+          <button
+            onClick={() => {
+              expand(!expanded)
+              ask(undefined)
+            }}
+            aria-expanded={expanded}
+          >
+            {expanded ? '收起' : '查看草稿'}
+            <ChevronDown size={15} />
+          </button>
+        </div>
+      )}
+      {error && (
+        <div className="rec-draft-error" role="alert">
+          {error}
+          <button aria-label="关闭提示" onClick={() => fail('')}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      {(!many || expanded) && drafts.length > 0 && (
+        <div className="rec-draft-list">
+          {drafts.map((d) => {
+            const deleting = confirm === d.id
+            return (
+              <div key={d.id} className="rec-draft-row">
+                <Film size={18} />
+                <div>
+                  {(deleting || !many) && (
+                    <strong>{deleting ? '删除这份录屏草稿？' : '有一份未保存的录屏'}</strong>
+                  )}
+                  <small>{draftDetails(d)}</small>
+                </div>
+                <button disabled={busy} onClick={() => ask(deleting ? undefined : d.id)}>
+                  {deleting ? '取消' : '丢弃'}
+                </button>
+                <button
+                  disabled={busy || (!deleting && !d.usable)}
+                  className={deleting ? 'rec-delete' : 'rec-primary'}
+                  onClick={() => void act(deleting ? 'discard' : 'open', d)}
+                >
+                  {deleting ? '确认删除' : '恢复录制'}
+                </button>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>,
+    host,
+  )
 }

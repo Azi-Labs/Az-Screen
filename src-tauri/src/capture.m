@@ -567,3 +567,10 @@ void az_camera_close(void *handle) {
         [obj.session stopRunning];
     }
 }
+
+#include <sys/mount.h>
+uint64_t az_free_space(const char *path) {
+    struct statfs disk;
+    if (statfs(path, &disk) != 0) return UINT64_MAX;
+    return (uint64_t)disk.f_bavail * disk.f_bsize;
+}

@@ -33,6 +33,34 @@ impl tauri::Assets<tauri::Wry> for Assets {
 
 fn probe(app: &AppHandle) -> Result<()> {
     let st = app.state::<Status>();
+    // Bind detached native menu items. No tray icon, shortcuts or input devices.
+    let item = |id: &str| {
+        tauri::menu::MenuItem::with_id(app, id, id, false, None::<&str>).map_err(|e| e.to_string())
+    };
+    app.manage(crate::RecordingMenu {
+        pause: item("record-pause")?,
+        stop: item("record-stop")?,
+        mode: Default::default(),
+    });
+    let verify_menu = |expected: (&str, bool, &str, bool)| -> Result<()> {
+        let items = app.state::<crate::RecordingMenu>();
+        let start = Instant::now();
+        loop {
+            let valid = items.pause.text().ok().as_deref() == Some(expected.0)
+                && items.pause.is_enabled().ok() == Some(expected.1)
+                && items.stop.text().ok().as_deref() == Some(expected.2)
+                && items.stop.is_enabled().ok() == Some(expected.3);
+            if valid {
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                return Err(format!("Unexpected native controls: {expected:?}"));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    crate::sync_record_menu(app, "countdown");
+    verify_menu(("暂停录屏", false, "取消录屏", true))?;
     let screen = platform::displays()
         .into_iter()
         .find(|d| d.x == 0 && d.y == 0)
@@ -122,6 +150,16 @@ fn probe(app: &AppHandle) -> Result<()> {
     };
     let initial = hits(&sheet);
     board.live.lock().unwrap().info.phase = "recording";
+    let command = |kind: &str| {
+        tauri::async_runtime::block_on(recording_op(app.clone(), dock.clone(), 2, kind.into()))
+    };
+    command("status")?;
+    verify_menu(("暂停录屏", true, "停止录屏", true))?;
+    command("pause")?;
+    verify_menu(("继续录屏", true, "停止录屏", true))?;
+    command("resume")?;
+    verify_menu(("暂停录屏", true, "停止录屏", true))?;
+    eprintln!("native controls: countdown / recording / paused / resumed");
     let brush =
         serde_json::from_value(serde_json::json!({"tool":"rect","color":"#00ff00","size":4}))
             .unwrap();
@@ -169,6 +207,40 @@ fn probe(app: &AppHandle) -> Result<()> {
     if !visible || !marked || !excluded || !clean {
         return Err("unexpected composition".into());
     }
+    // Keep through the native command without depending on a final UI status.
+    // Only synthetic video in this isolated directory can become a draft.
+    let base = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let dir = base.path().join("take-synthetic");
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    fs::write(dir.join(META), serde_json::to_vec(&opts).unwrap()).map_err(|e| e.to_string())?;
+    let mut writer = encode::Writer::open(&dir, 64, 64, 24)?;
+    for _ in 0..12 {
+        writer.frame(&[30, 40, 220, 255].repeat(64 * 64))?;
+    }
+    let b = board.clone();
+    let temp = dir.clone();
+    run.dir = dir.clone();
+    run.worker = Some(thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while b.snapshot().phase != "stopping" {
+            if Instant::now() > deadline || b.abort.load(SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        writer.end().unwrap();
+        review(&temp, &b).unwrap();
+    }));
+    drop(slot);
+    command("keep")?;
+    verify_menu(("暂停录屏", false, "停止录屏", false))?;
+    if st.recording.lock().unwrap().is_some()
+        || drafts::list(base.path())?.len() != 1
+        || !drafts::cached_preview(&dir).is_some_and(|ms| ms.abs_diff(500) < 45)
+    {
+        return Err("draft was not finalized on keep".into());
+    }
+    eprintln!("native keep: encoder flushed and 500ms playable draft recovered");
     Ok(())
 }
 

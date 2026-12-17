@@ -1,10 +1,12 @@
 //! A single explicitly started take owns the capture worker and its media.
 //! The webview issues transport commands, never polls for raw video frames.
 pub mod camera;
+mod drafts;
 mod encode;
 pub mod keys;
 pub mod media;
 mod sound;
+mod space;
 pub mod stage;
 #[cfg(all(test, windows, feature = "smoke"))]
 mod stage_test;
@@ -214,53 +216,32 @@ fn remove(dir: &Path) -> Result<()> {
     let _ = fs::remove_dir(dir);
     Ok(())
 }
-fn recoverable(app: &AppHandle) -> Result<Option<(PathBuf, Options)>> {
-    let base = root(app)?;
-    if !base.is_dir() {
-        return Ok(None);
+#[tauri::command]
+pub async fn recording_drafts(app: AppHandle, window: View) -> Result<Vec<drafts::Draft>> {
+    if window.label() != "main" {
+        return Err("只能在工作台查看录制".into());
     }
-    let mut entries: Vec<_> = fs::read_dir(base)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .collect();
-    entries.sort_by_key(|e| std::cmp::Reverse(e.metadata().ok().and_then(|m| m.modified().ok())));
-    for entry in entries {
-        if !entry.file_name().to_string_lossy().starts_with("take-")
-            || !entry.file_type().is_ok_and(|t| t.is_dir())
-        {
-            continue;
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<Status>();
+        if st.recording.lock().unwrap().is_some() {
+            return Ok(vec![]);
         }
-        let dir = entry.path();
-        if [
-            META,
-            VIDEO,
-            PREVIEW,
-            CHANNELS[0],
-            CHANNELS[1],
-            keys::CAPTIONS,
-        ]
-        .iter()
-        .any(|p| dir.join(p).is_symlink())
-        {
-            continue;
+        let drafts = drafts::list(&root(&app)?)?;
+        if st.recording.lock().unwrap().is_some() {
+            return Ok(vec![]);
         }
-        let Ok(bytes) = fs::read(dir.join(META)) else {
-            continue;
-        };
-        let Some(options) = serde_json::from_slice::<Options>(&bytes)
-            .ok()
-            .and_then(|c| c.validate().ok())
-        else {
-            continue;
-        };
-        // An interrupted export may have left its temporary libass input.
-        let _ = fs::remove_file(dir.join(keys::CAPTIONS));
-        return Ok(Some((dir, options)));
-    }
-    Ok(None)
+        Ok(drafts)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 fn review(dir: &Path, board: &Board) -> Result<()> {
     let ms = encode::preview(dir)?;
+    prepare_review(dir, board, ms)
+}
+// An existing preview is already a complete remux. A kept draft can use it
+// directly even if the cache disk no longer has room for another full copy.
+fn prepare_review(dir: &Path, board: &Board, ms: u64) -> Result<()> {
     let mut live = board.live.lock().unwrap();
     for (i, name) in CHANNELS.iter().enumerate() {
         if live.info.options.audio[i] && sound::seal(&dir.join(name), ms).is_err() {
@@ -326,6 +307,7 @@ fn record_frames(
     }
     let mut writer = encode::Writer::open(dir, w, h, opts.fps)?;
     let mut next_check = Instant::now();
+    let mut next_space = next_check + Duration::from_secs(2);
     let mut frames = 0u64;
     let mut next_keys = Instant::now();
     #[cfg(target_os = "macos")]
@@ -356,6 +338,10 @@ fn record_frames(
                     return Err("显示器布局改变，已中断录制".into());
                 }
                 next_check = now + Duration::from_millis(500);
+            }
+            if now >= next_space {
+                space::recording(dir)?;
+                next_space = now + Duration::from_secs(2);
             }
             let (phase, elapsed) = {
                 let live = board.live.lock().unwrap();
@@ -484,13 +470,34 @@ impl Run {
 pub fn route(app: &AppHandle, kind: &str) -> bool {
     if !matches!(
         kind,
-        "capture" | "delay" | "quit" | "record-stop" | "record-pause"
+        "capture" | "delay" | "repeat" | "quit" | "record-stop" | "record-pause"
     ) {
         return false;
     }
     let st = app.state::<Status>();
-    let Ok(guard) = st.recording.try_lock() else {
-        return true;
+    // Menu and shortcut callbacks run on the UI thread. Never block it behind
+    // native window restoration, and don't swallow a click during a status read.
+    let guard = match st.recording.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let app = app.clone();
+            let action = kind.to_owned();
+            thread::spawn(move || {
+                let state = app.state::<Status>();
+                let guard = state.recording.lock().unwrap();
+                if let Some(r) = guard.as_ref() {
+                    let owner = r.owner.clone();
+                    let phase = r.board.snapshot().phase;
+                    drop(guard);
+                    send_control(&app, &owner, phase, &action);
+                } else if action == "quit" {
+                    drop(guard);
+                    app.exit(0);
+                }
+            });
+            return true;
+        }
+        Err(_) => return false,
     };
     let Some(run) = guard.as_ref() else {
         return false;
@@ -498,14 +505,20 @@ pub fn route(app: &AppHandle, kind: &str) -> bool {
     let phase = run.board.snapshot().phase;
     let owner = run.owner.clone();
     drop(guard);
-    if let Some(w) = app.get_webview_window(&owner) {
+    send_control(app, &owner, phase, kind);
+    true
+}
+fn send_control(app: &AppHandle, owner: &str, phase: &str, kind: &str) {
+    if kind == "record-pause" && !matches!(phase, "recording" | "paused") {
+        return;
+    }
+    if let Some(w) = app.get_webview_window(owner) {
         if phase == "review" || phase == "failed" || kind == "quit" {
             let _ = w.show();
             let _ = w.set_focus();
         }
         let _ = w.emit("record-control", kind);
     }
-    true
 }
 fn current<'a>(slot: &'a mut Option<Run>, window: &View, token: u64) -> Result<&'a mut Run> {
     slot.as_mut()
@@ -560,6 +573,7 @@ pub async fn recording_begin(
         st.cameras.lock().unwrap().check(id, &ids)?;
         let base = root(&app)?;
         fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        space::before_start(&base, &options)?;
         let temp = tempfile::Builder::new()
             .prefix("take-")
             .tempdir_in(base)
@@ -594,6 +608,8 @@ pub async fn recording_begin(
             app.state::<Status>().cameras.lock().unwrap().release(id);
         });
         let info = board.snapshot();
+        st.remember_area(id, area);
+        crate::sync_record_menu(window.app_handle(), info.phase);
         *slot = Some(Run {
             owner: "shot".into(),
             token,
@@ -620,23 +636,44 @@ pub async fn recording_op(
         let st = app.state::<Status>();
         let mut slot = st.recording.lock().unwrap();
         let r = current(&mut slot, &window, token)?;
-        if kind == "close" || kind == "keep" {
+        let quit = matches!(kind.as_str(), "keep-quit" | "close-quit");
+        let keep = matches!(kind.as_str(), "keep" | "keep-quit");
+        if keep || matches!(kind.as_str(), "close" | "close-quit") {
             if r.board.snapshot().phase == "exporting" {
                 return Err("请等待导出结束或取消导出".into());
             }
-            r.board.abort.store(true, SeqCst);
+            // A kept recording must flush the encoder just like a normal stop.
+            if keep {
+                let mut live = r.board.live.lock().unwrap();
+                if matches!(live.info.phase, "recording" | "paused") {
+                    live.clock.pause(Instant::now());
+                    live.info.phase = "stopping";
+                } else if matches!(live.info.phase, "starting" | "countdown") {
+                    return Err("录制还未开始，请重试或取消录制".into());
+                }
+            } else {
+                r.board.abort.store(true, SeqCst);
+            }
             if let Some(worker) = r.worker.take() {
                 let _ = worker.join();
             }
             r.restore(&window)?;
-            if kind == "close" || !r.dir.join(VIDEO).metadata().is_ok_and(|m| m.len() > 0) {
+            if !keep {
                 remove(&r.dir)?;
+            } else if !r.dir.join(VIDEO).metadata().is_ok_and(|m| m.len() > 0) {
+                return Err("没有可保留的画面，请选择放弃并返回".into());
             }
             *slot = None;
+            crate::sync_record_menu(&app, "closed");
+            drop(slot);
+            if quit {
+                app.exit(0);
+            }
             return Ok(None);
         }
         r.board.transport(&kind)?;
         let info = r.board.snapshot();
+        crate::sync_record_menu(&app, info.phase);
         if info.phase == "stopping" {
             r.stage.close(&window, r.token)
         }
@@ -649,7 +686,12 @@ pub async fn recording_op(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-pub async fn recording_recover(app: AppHandle, window: View, kind: String) -> Result<Option<Info>> {
+pub async fn recording_recover(
+    app: AppHandle,
+    window: View,
+    kind: String,
+    id: String,
+) -> Result<Option<Info>> {
     tauri::async_runtime::spawn_blocking(move || {
         if window.label() != "main" {
             return Err("只能在工作台恢复录制".into());
@@ -657,17 +699,10 @@ pub async fn recording_recover(app: AppHandle, window: View, kind: String) -> Re
         let st = app.state::<Status>();
         let mut slot = st.recording.lock().unwrap();
         if slot.is_some() {
-            return Ok(None);
+            return Err("请先处理当前录制".into());
         }
-        let Some((dir, mut opts)) = recoverable(&app)? else {
-            return Ok(None);
-        };
-        opts.quick = false;
-        opts.keys = false;
-        let token = st.next();
-        let board = Arc::new(Board::new(token, opts));
+        let (dir, mut opts) = drafts::resolve(&root(&app)?, &id)?;
         match kind.as_str() {
-            "check" => return Ok(Some(board.snapshot())),
             "discard" => {
                 remove(&dir)?;
                 return Ok(None);
@@ -675,7 +710,16 @@ pub async fn recording_recover(app: AppHandle, window: View, kind: String) -> Re
             "open" => {}
             _ => return Err("无效的恢复操作".into()),
         }
-        review(&dir, &board)?;
+        let _ = fs::remove_file(dir.join(keys::CAPTIONS));
+        opts.quick = false;
+        opts.keys = false;
+        let token = st.next();
+        let board = Arc::new(Board::new(token, opts));
+        if let Some(ms) = drafts::cached_preview(&dir) {
+            prepare_review(&dir, &board, ms)?;
+        } else {
+            review(&dir, &board)?;
+        }
         let info = board.snapshot();
         *slot = Some(Run {
             owner: "main".into(),
@@ -745,7 +789,8 @@ pub async fn recording_export(
     token: u64,
     mode: String,
     edit: Edit,
-) -> Result<String> {
+    ticket: Option<u64>,
+) -> Result<serde_json::Value> {
     tauri::async_runtime::spawn_blocking(move || {
         if !matches!(mode.as_str(), "save" | "quick" | "copy") {
             return Err("未知的导出操作".into());
@@ -775,19 +820,27 @@ pub async fn recording_export(
                 let _ = window.set_always_on_top(true);
             }
             let Some((path, replace)) = path? else {
-                return Ok(String::new());
+                return Ok(serde_json::Value::Null);
             };
             if path.starts_with(&dir) {
                 return Err("请选择录制缓存以外的位置".into());
             }
             encode::export(&dir, &path, replace, &info.options, &edit, &board)?;
-            if mode == "copy" {
-                let _serial = st.copy_lock.lock().unwrap();
-                arboard::Clipboard::new()
-                    .and_then(|mut c| c.set().file_list(&[&path]))
-                    .map_err(|_| format!("已保存到 {}，剪贴板暂不可用", path.display()))?;
-            }
-            Ok(path.display().to_string())
+            let message = if mode == "copy" {
+                match st.clipboard.claim(ticket.unwrap_or_default()) {
+                    Ok(_guard) => match arboard::Clipboard::new()
+                        .and_then(|mut c| c.set().file_list(&[&path]))
+                    {
+                        Ok(()) => "已复制文件",
+                        Err(_) => "已保存，剪贴板暂不可用",
+                    },
+                    Err(e) if e == "expired" => "已保存，已保留较新的复制内容",
+                    Err(_) => "已保存，未能复制",
+                }
+            } else {
+                "已保存"
+            };
+            Ok(serde_json::json!({"path":path.display().to_string(),"message":message}))
         })();
         board.live.lock().unwrap().info.phase = "review";
         result

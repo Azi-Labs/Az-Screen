@@ -47,6 +47,7 @@ export class LongImage {
     readonly monitor: Rect,
     readonly action: Finish,
     readonly back: () => void,
+    private ticket?: Promise<number>,
   ) {
     this.args = { id: source.id, token: result.token }
     this.whole = { x: 0, y: 0, w: result.w, h: result.h }
@@ -56,6 +57,11 @@ export class LongImage {
     const cap = Math.min(16384, Math.floor(budget / across))
     this.parts = Math.ceil(length / cap)
     this.pageSize = Math.ceil(length / this.parts)
+  }
+  takeTicket() {
+    const ticket = this.ticket
+    this.ticket = undefined
+    return ticket
   }
   get viewport() {
     const b = this.source.bounds,

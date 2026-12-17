@@ -99,7 +99,7 @@ export function Reader({ s }: { s: Session }) {
       .map((l) => l.text)
       .join('\n')
   const text = merge ? joinLines(raw) : raw
-  async function copy(all = false) {
+  async function copy(all = false, pending?: Promise<number>) {
     const el = input.current
     const part =
       el && el.selectionEnd !== el.selectionStart
@@ -110,11 +110,23 @@ export function Reader({ s }: { s: Session }) {
       : (merge && part ? joinLines(part) : part) || text
     if (!content.trim()) return
     try {
-      await writeText(s.scene.id, content)
+      await writeText(
+        s.scene.id,
+        content,
+        pending,
+        s.pin || s.long
+          ? undefined
+          : {
+              x: Math.round(region.x),
+              y: Math.round(region.y),
+              w: Math.round(region.w),
+              h: Math.round(region.h),
+            },
+      )
       if (s.pin) s.tip('已复制文字')
       else await s.close()
     } catch (e) {
-      s.tip(e)
+      if (describe(e) !== 'expired') s.tip(e)
     }
   }
   useEffect(() => {
@@ -131,7 +143,7 @@ export function Reader({ s }: { s: Session }) {
     s.quickRead = undefined
     if (quick === 'select') select(lines.map((_, i) => i))
     else {
-      void copy(true)
+      void copy(true, s.readTicket)
       s.toggleRead()
     }
   }, [s.reading, s.quickRead, lines])

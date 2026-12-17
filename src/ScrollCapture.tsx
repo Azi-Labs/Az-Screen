@@ -19,7 +19,7 @@ import {
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react'
-import { command, describe } from './bridge'
+import { command, describe, reserveCopy } from './bridge'
 import { type Rect, type Settings } from './model'
 import { LongImage, dimensions, type Progress, type Finish } from './longImage'
 import type { Session, Props } from './session'
@@ -256,12 +256,14 @@ export function ScrollCapture({
     fail('')
     toggle(false)
     try {
+      const ticket = action === 'copy' || action === 'text' ? reserveCopy() : undefined
       const result = finished ? status : await run('finish')
       update(result)
       if (!result.finished) return
       trim([0, 0])
       finish(true)
-      const next = new LongImage(s.scene, result, plan.monitor, action, back)
+      const next = new LongImage(s.scene, result, plan.monitor, action, back, ticket)
+      if (next.parts > 1 && action === 'copy') next.takeTicket()
       await next.load(0)
       if (mounted.current && !cancelled.current) edit(next)
     } catch (e) {

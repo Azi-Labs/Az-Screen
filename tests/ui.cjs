@@ -50,6 +50,7 @@ function mock({ label, scene, base }) {
         return p.handler
       }
       if (key === 'plugin:event|unlisten') return
+      if (key === 'reserve_copy') return window.reserveCopy?.() ?? 1
       if (key === 'scene') return scene
       if (key === 'settings') return prefs
       if (key === 'configure') {
@@ -107,6 +108,7 @@ function mock({ label, scene, base }) {
         ctx.drawImage(image, 0, 0)
         window.lastImage = c.toDataURL()
         window.check = (x, y) => [...ctx.getImageData(x, y, 1, 1).data]
+        if (key === 'publish' && meta.action === 'copy') await window.finishCopy?.(meta)
         seen.push({ key, meta, w: image.width, h: image.height })
         if (key === 'recognize') {
           if (window.ocrError) throw '识字进程意外退出，请重试'

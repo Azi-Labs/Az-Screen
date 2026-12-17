@@ -24,7 +24,7 @@ import {
 } from './model'
 import type { History, Mark, PinModel, Point, Rect, Scene, Settings, Style, Tool } from './model'
 import { baseImage, paint, pixel, textRect, type Raster } from './render'
-import { describe, option, output, win, type Action, type Line } from './bridge'
+import { describe, option, output, reserveCopy, win, type Action, type Line } from './bridge'
 export const colors = [
   '#ff454e',
   '#ff9f1a',
@@ -127,6 +127,7 @@ export class Session {
     }
   }
   quickRead?: 'copy' | 'select'
+  readTicket?: Promise<number>
   prepared = false
   initialRead?: { items: Mark[]; promise: Promise<Line[]> }
   cache?: { area: string; items: Mark[]; lines: Line[] }
@@ -135,6 +136,30 @@ export class Session {
   render: () => void
   point: Point
   region?: Rect
+  recentIndex = -1
+  cycleRegion(reverse: boolean) {
+    const list = this.scene.regions ?? []
+    this.stopProbe()
+    if (!list.length) {
+      this.tip('当前屏幕布局没有可复用的选区，请拖动框选')
+      return
+    }
+    this.recentIndex =
+      this.recentIndex < 0
+        ? reverse
+          ? list.length - 1
+          : 0
+        : (this.recentIndex + (reverse ? -1 : 1) + list.length) % list.length
+    this.region = { ...list[this.recentIndex] }
+    this.levels = []
+    this.tip(
+      '最近选区 ' +
+        (this.recentIndex + 1) +
+        ' / ' +
+        list.length +
+        (list.length > 1 ? ' · R 上一个　Shift+R 下一个' : ''),
+    )
+  }
   history: History
   selected?: number
   gesture?: Gesture
@@ -268,6 +293,8 @@ export class Session {
     this.draggingSpace = false
     this.reading = !this.reading
     this.quickRead = this.reading ? quick : undefined
+    this.readTicket =
+      this.quickRead === 'copy' ? (this.long?.takeTicket() ?? reserveCopy()) : undefined
     if (this.compact) this.toggleCompact()
     this.render()
   }
@@ -394,9 +421,10 @@ export class Session {
                 zoom: 1,
               }
             : undefined
+        const ticket = action === 'copy' ? (doc?.takeTicket() ?? reserveCopy()) : undefined
         const image = model && !part ? this.original() : this.flattened()
         const at = doc ? { ...r, x: doc.monitor.x, y: doc.monitor.y } : r
-        msg = await output(this.scene, action, at, image, model)
+        msg = await output(this.scene, action, at, image, model, ticket)
       }
       this.busy = false
       if (part && msg) this.tip(action === 'pin' ? '本段已贴到桌面' : '已复制当前分段')
@@ -413,14 +441,19 @@ export class Session {
     const sample = pixel(this.rasters, this.point)
     if (!sample) return
     try {
-      await invoke('copy_color', { id: this.scene.id, value: rgb ? sample.rgb : sample.hex })
+      await invoke('copy_color', {
+        id: this.scene.id,
+        ticket: await reserveCopy(),
+        value: rgb ? sample.rgb : sample.hex,
+      })
       if (!this.region) await this.close()
       else this.tip('已复制颜色')
     } catch (e) {
-      this.tip(e)
+      if (describe(e) !== 'expired') this.tip(e)
     }
   }
   choose(tool: Tool) {
+    this.recentIndex = -1
     this.finishText()
     this.selected = undefined
     this.tool = tool
@@ -536,6 +569,7 @@ export class Session {
       return
     }
     if (e.button !== 0) return
+    this.recentIndex = -1
     if (!this.region) this.bypass = e.altKey
     e.preventDefault()
     if (this.menu) {
@@ -869,6 +903,19 @@ export class Session {
       e.preventDefault()
       return
     }
+    if (
+      k === 'r' &&
+      !mod &&
+      !e.altKey &&
+      !this.pin &&
+      !this.long &&
+      (!this.region || this.recentIndex >= 0) &&
+      !this.history.items.length
+    ) {
+      if (!e.repeat) this.cycleRegion(e.shiftKey)
+      e.preventDefault()
+      return
+    }
     if (k === ' ') {
       this.draggingSpace = true
       this.render()
@@ -888,6 +935,7 @@ export class Session {
     else if (mod && k === 's') void this.publish(e.shiftKey ? 'quick' : 'save')
     else if (mod && k === 't' && !this.pin) void this.publish('pin')
     else if (mod && k === 'a' && !this.pin && !this.long) {
+      this.recentIndex = -1
       const monitor = target(this.scene, this.point, false)
       this.region =
         this.region && JSON.stringify(this.region) === JSON.stringify(monitor)
@@ -898,6 +946,7 @@ export class Session {
     else if (!mod && k === 'c' && !this.pin) void this.copyColor(e.shiftKey)
     else if (k === 'delete' || k === 'backspace') this.remove()
     else if (k.startsWith('arrow')) {
+      this.recentIndex = -1
       const step =
         (e.shiftKey ? 10 : 1) / scaleFor(this.scene, this.region ?? { ...this.point, w: 1, h: 1 })
       const d = {

@@ -11,7 +11,7 @@ import {
   X,
   MousePointerClick,
 } from 'lucide-react'
-import { describe, mac, useEvent } from './bridge'
+import { describe, mac, reserveCopy, useEvent } from './bridge'
 import { colorValue } from './recognition'
 import type { Settings } from './model'
 const sources = { copy: '复制', save: '保存', pin: '图片贴图', text: '文字贴图', color: '颜色贴图' }
@@ -24,7 +24,8 @@ type Entry = {
   text: string
   status: number
 }
-const operation = (kind: string, id = 0) => invoke('history_do', { id, kind })
+const operation = async (kind: string, id = 0) =>
+  invoke('history_do', { id, kind, ...(kind === 'copy' ? { ticket: await reserveCopy() } : {}) })
 type Notify = { tip: (message: unknown) => void }
 function Thumbnail({ item }: { item: Entry }) {
   const el = useRef<HTMLDivElement>(null)
@@ -155,7 +156,7 @@ export function Library({ tip, off, settings }: Notify & { off: boolean; setting
         bump((t) => t + 1)
       }
     } catch (e) {
-      tip(e)
+      if (describe(e) !== 'expired') tip(e)
     }
   }
   return (
