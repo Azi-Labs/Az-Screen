@@ -251,3 +251,187 @@ pub fn restore(hwnd: usize) {
         }
     }
 }
+
+// Cut a physical hole in the existing window. Nothing from the toolbar or the
+// frozen frame can cover this rectangle, and the OS routes manual gestures.
+pub struct ScrollSource {
+    area: Rect,
+    shot: usize,
+    target: usize,
+    pid: u32,
+    initial: Rect,
+}
+fn target_bounds(target: usize) -> Result<Rect, String> {
+    let mut bounds = RECT::default();
+    if unsafe { GetWindowRect(target as HWND, &mut bounds) } == 0 {
+        return Err("目标窗口不可用".into());
+    }
+    Ok(rect(bounds))
+}
+fn root_at(x: i32, y: i32) -> usize {
+    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) as usize }
+}
+fn reveal_region(shot: HWND, full: Rect, area: Rect) -> Result<(), String> {
+    let x = area.x - full.x;
+    let y = area.y - full.y;
+    unsafe {
+        let outer = CreateRectRgn(0, 0, full.w, full.h);
+        let hole = CreateRectRgn(x, y, x + area.w, y + area.h);
+        let valid =
+            !outer.is_null() && !hole.is_null() && CombineRgn(outer, outer, hole, RGN_DIFF) > 1;
+        if !hole.is_null() {
+            DeleteObject(hole);
+        }
+        if !valid || SetWindowRgn(shot, outer, 1) == 0 {
+            if !outer.is_null() {
+                DeleteObject(outer);
+            }
+            return Err("无法移开截图层，请调整选区后重试".into());
+        }
+        DwmFlush();
+    }
+    Ok(())
+}
+fn post_wheel(child: HWND, x: i32, y: i32, horizontal: bool) -> Result<(), String> {
+    unsafe {
+        let (msg, delta) = if horizontal {
+            (WM_MOUSEHWHEEL, 120i16)
+        } else {
+            (WM_MOUSEWHEEL, -120i16)
+        };
+        let pos = ((x as u16 as usize) | ((y as u16 as usize) << 16)) as isize;
+        if PostMessageW(child, msg, (delta as u16 as usize) << 16, pos) == 0 {
+            return Err("目标未接受滚轮消息，请手动滚动".into());
+        }
+    }
+    Ok(())
+}
+impl ScrollSource {
+    pub fn open(w: &crate::View, full: Rect, area: Rect, _dock: Rect) -> Result<Self, String> {
+        let shot = w.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+        reveal_region(shot, full, area)?;
+        let target = root_at(area.x + area.w / 2, area.y + area.h / 2);
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(target as HWND, &mut pid);
+        }
+        if target == 0 || pid == 0 || pid == std::process::id() {
+            return Err("请框选其他窗口中的滚动内容".into());
+        }
+        Ok(Self {
+            area,
+            shot: shot as usize,
+            target,
+            pid,
+            initial: target_bounds(target)?,
+        })
+    }
+    pub fn check(&self) -> Result<(), String> {
+        let r = self.area;
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(self.target as HWND, &mut pid);
+        }
+        if pid != self.pid
+            || root_at(r.x + r.w / 2, r.y + r.h / 2) != self.target
+            || target_bounds(self.target)? != self.initial
+        {
+            return Err("原窗口已移动或被遮挡，请恢复窗口后继续".into());
+        }
+        Ok(())
+    }
+    pub fn sample(&self) -> Result<Tile, String> {
+        desktop(self.area, &[self.area])
+    }
+    pub fn wheel(&self, x: i32, y: i32, horizontal: bool) -> Result<(), String> {
+        self.check()?;
+        let fg = foreground();
+        if !self.area.contains(x, y)
+            || root_at(x, y) != self.target
+            || !(fg == self.target || fg == self.shot)
+        {
+            return Err("焦点或鼠标已离开目标，自动滚动已停止".into());
+        }
+        unsafe {
+            let child = WindowFromPoint(POINT { x, y });
+            if GetAncestor(child, GA_ROOT) as usize != self.target {
+                return Err("鼠标已离开目标".into());
+            }
+            post_wheel(child, x, y, horizontal)?;
+        }
+        Ok(())
+    }
+}
+pub fn reset_scroll(w: &crate::View, _full: Rect) -> Result<(), String> {
+    let shot = w.hwnd().map_err(|e| e.to_string())?.0 as HWND;
+    if unsafe { SetWindowRgn(shot, null_mut(), 1) } == 0 {
+        return Err("无法恢复截图层，请重新截图".into());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Windows region and wheel routing on a private hidden test window"]
+fn native_scroll_window() {
+    use windows::core::w;
+    unsafe {
+        let full = Rect {
+            x: -28000,
+            y: -28000,
+            w: 900,
+            h: 670,
+        };
+        let area = Rect {
+            x: full.x + 55,
+            y: full.y + 44,
+            w: 610,
+            h: 420,
+        };
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC").as_ptr(),
+            w!("Az scroll test").as_ptr(),
+            WS_POPUP,
+            full.x,
+            full.y,
+            full.w,
+            full.h,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        reveal_region(hwnd, full, area).unwrap();
+        let r = CreateRectRgn(0, 0, 0, 0);
+        assert!(!r.is_null());
+        assert!(GetWindowRgn(hwnd, r) > 1);
+        for (x, y) in [
+            (54, 44),
+            (55, 43),
+            (55, 44),
+            (664, 463),
+            (665, 463),
+            (664, 464),
+        ] {
+            assert_eq!(
+                PtInRegion(r, x, y) == 0,
+                area.contains(full.x + x, full.y + y)
+            );
+        }
+        DeleteObject(r);
+        assert_ne!(SetWindowRgn(hwnd, null_mut(), 1), 0);
+        for (horizontal, msg, delta) in
+            [(false, WM_MOUSEWHEEL, -120i16), (true, WM_MOUSEHWHEEL, 120)]
+        {
+            post_wheel(hwnd, area.x, area.y, horizontal).unwrap();
+            let mut received = MSG::default();
+            assert_ne!(PeekMessageW(&mut received, hwnd, msg, msg, PM_REMOVE), 0);
+            assert_eq!(received.hwnd, hwnd);
+            assert_eq!((received.wParam >> 16) as i16, delta);
+            assert_eq!(received.lParam as i16 as i32, area.x);
+            assert_eq!((received.lParam >> 16) as i16 as i32, area.y);
+        }
+        DestroyWindow(hwnd);
+    }
+}

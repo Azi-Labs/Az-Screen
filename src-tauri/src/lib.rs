@@ -13,9 +13,11 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
+mod scroll;
 mod settings;
 #[cfg(feature = "smoke")]
 mod smoke;
+mod stitch;
 
 use geometry::{Rect, Scene, Tile};
 use serde_json::{json, Value};
@@ -47,6 +49,8 @@ struct Status {
     prefs: Mutex<Settings>,
     changing: Mutex<()>,
     capture_lock: Mutex<()>,
+    scroll: Mutex<Option<scroll::Run>>,
+    scroll_stop: std::sync::atomic::AtomicBool,
     copy_lock: Mutex<()>,
     copy_seq: AtomicU64,
     pending: Mutex<HashMap<u64, std::sync::mpsc::SyncSender<()>>>,
@@ -132,6 +136,7 @@ fn begin(app: &AppHandle, id: u64, delay: bool) -> Result<(), String> {
     }
     let foreground = platform::foreground();
     let w = app.get_webview_window("shot").ok_or("取景窗口不可用")?;
+    scroll::clear(&st, &w)?;
     let mut wait = false;
     if w.is_visible().unwrap_or(false) {
         w.hide().map_err(|e| e.to_string())?;
@@ -398,6 +403,7 @@ async fn dismiss(
         st.active
             .compare_exchange(id, 0, SeqCst, SeqCst)
             .map_err(|_| "expired")?;
+        scroll::clear(&st, &window)?;
         window.hide().map_err(|e| e.to_string())?;
         st.scenes.lock().unwrap().remove("shot");
         #[cfg(feature = "smoke")]
@@ -558,7 +564,19 @@ async fn publish(
                 let id = state.next();
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 state.pending.lock().unwrap().insert(id, tx);
-                let result = pin(&app, Scene::pin(id, tile, packet.model)).and_then(|_| {
+                let mut pinned = Scene::pin(id, tile, packet.model);
+                if packet.long {
+                    if let Some(screen) = platform::displays()
+                        .into_iter()
+                        .find(|d| d.contains(at.x, at.y))
+                    {
+                        pinned.bounds = pinned.bounds.fitted(screen);
+                        if let Some(model) = pinned.model.as_mut() {
+                            model["zoom"] = json!(pinned.bounds.w as f64 / at.w as f64);
+                        }
+                    }
+                }
+                let result = pin(&app, pinned).and_then(|_| {
                     rx.recv_timeout(Duration::from_secs(6))
                         .map_err(|_| "贴图未能及时显示，请重试".to_owned())
                 });
@@ -731,6 +749,12 @@ pub fn run() {
             pin_option,
             publish,
             ocr::recognize,
+            scroll::scroll_start,
+            scroll::scroll_op,
+            scroll::scroll_preview,
+            scroll::scroll_pixels,
+            scroll::scroll_save,
+            scroll::scroll_write,
             controls::snap_controls,
             controls::accessibility,
             archive::checkpoint,

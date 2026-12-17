@@ -40,7 +40,7 @@ pub fn atomic(p: &Path, contents: &[u8], allow_replace: bool) -> std::io::Result
     }
     Ok(())
 }
-pub fn quick(dir: &Path, name: &str, png: &[u8]) -> Result<String, String> {
+fn quick(dir: &Path, name: &str, png: &[u8]) -> Result<String, String> {
     for i in 0..1000 {
         let base = if i == 0 {
             name.into()
@@ -56,7 +56,7 @@ pub fn quick(dir: &Path, name: &str, png: &[u8]) -> Result<String, String> {
     }
     Err("文件名冲突，请选择其他文件名".into())
 }
-pub fn save(app: &AppHandle, png: &[u8], prompt: bool) -> Result<String, String> {
+fn destination(app: &AppHandle) -> (PathBuf, String) {
     let folder = PathBuf::from(&app.state::<Status>().prefs.lock().unwrap().folder);
     let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
     let name = format!(
@@ -68,8 +68,35 @@ pub fn save(app: &AppHandle, png: &[u8], prompt: bool) -> Result<String, String>
         now.minute(),
         now.second()
     );
+    (folder, name)
+}
+pub fn save(app: &AppHandle, png: &[u8], prompt: bool) -> Result<String, String> {
     if !prompt {
+        let (folder, name) = destination(app);
         return quick(&folder, &name, png);
+    }
+    let Some((p, replace)) = save_path(app, prompt)? else {
+        return Ok(String::new());
+    };
+    atomic(&p, png, replace).map_err(|e| format!("保存失败 · {e}"))?;
+    *app.state::<Status>().last_dir.lock().unwrap() = p.parent().map(Path::to_path_buf);
+    Ok(p.display().to_string())
+}
+pub fn save_path(app: &AppHandle, prompt: bool) -> Result<Option<(PathBuf, bool)>, String> {
+    let (folder, name) = destination(app);
+    if !prompt {
+        for i in 0..1000 {
+            let base = if i == 0 {
+                name.clone()
+            } else {
+                format!("{name}-{i}")
+            };
+            let target = folder.join(format!("{base}.png"));
+            if !target.exists() {
+                return Ok(Some((target, false)));
+            }
+        }
+        return Err("文件名冲突，请选择其他文件名".into());
     }
     let dialog = rfd::FileDialog::new()
         .set_title("保存截图")
@@ -89,7 +116,7 @@ pub fn save(app: &AppHandle, png: &[u8], prompt: bool) -> Result<String, String>
         dialog
     };
     let Some(mut p) = dialog.save_file() else {
-        return Ok(String::new());
+        return Ok(None);
     };
     let explicit = p.extension().is_some();
     if !explicit {
@@ -98,14 +125,14 @@ pub fn save(app: &AppHandle, png: &[u8], prompt: bool) -> Result<String, String>
     if !p.extension().is_some_and(|s| s.eq_ignore_ascii_case("png")) {
         return Err("请使用 .png 扩展名".into());
     }
-    atomic(&p, png, explicit).map_err(|e| format!("保存失败 · {e}"))?;
-    *app.state::<Status>().last_dir.lock().unwrap() = p.parent().map(Path::to_path_buf);
-    Ok(p.display().to_string())
+    Ok(Some((p, explicit)))
 }
 #[derive(Deserialize)]
 pub struct Output {
     pub id: u64,
     pub action: String,
+    #[serde(default)]
+    pub long: bool,
     #[serde(default)]
     pub at: Rect,
     pub model: Option<serde_json::Value>,

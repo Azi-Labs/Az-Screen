@@ -20,6 +20,7 @@ import {
   Pin,
   Redo2,
   ScanText,
+  GalleryVerticalEnd,
   RectangleHorizontal,
   Square,
   Trash2,
@@ -48,6 +49,7 @@ const tools = {
   blur: [Droplets, '模糊'],
 } as const
 export function viewport(s: Session) {
+  if (s.long) return s.long.viewport
   if (s.pin) return { x: 0, y: 0, w: innerWidth, h: innerHeight }
   const r = s.area
   const nearest =
@@ -86,7 +88,11 @@ export function Toolbar({ s }: { s: Session }) {
       width = el.offsetWidth,
       height = el.offsetHeight
     const { left, top } = placement({ ...r, x: r.x - v.x, y: r.y - v.y }, width, height, v.w, v.h)
-    const p = s.dock ?? { x: v.x + left, y: v.y + top }
+    const p =
+      s.dock ??
+      (s.long
+        ? { x: v.x + (v.w - width) / 2, y: v.y + v.h - height - 12 }
+        : { x: v.x + left, y: v.y + top })
     el.style.left = clamp(p.x, v.x + 3, Math.max(v.x + 3, v.x + v.w - width - 3)) + 'px'
     el.style.top = clamp(p.y, v.y + 3, Math.max(v.y + 3, v.y + v.h - height - 3)) + 'px'
   })
@@ -146,6 +152,11 @@ export function Toolbar({ s }: { s: Session }) {
           <Redo2 />
         </button>
         <em />
+        {!s.pin && !s.long && (
+          <button title="长截图  L" aria-label="长截图" onClick={() => s.beginScroll()}>
+            <GalleryVerticalEnd />
+          </button>
+        )}
         <button title="识别文字  O" onClick={() => s.toggleRead()}>
           <ScanText />
         </button>
@@ -165,7 +176,7 @@ export function Toolbar({ s }: { s: Session }) {
             <Check />
           </button>
         ) : (
-          <button title="取消  Esc" onClick={() => s.close()}>
+          <button title="取消  Esc" onClick={() => s.dismissEditor()}>
             <X />
           </button>
         )}

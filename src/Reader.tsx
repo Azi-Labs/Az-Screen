@@ -59,7 +59,11 @@ export function Reader({ s }: { s: Session }) {
     s.initialRead = undefined
     void Promise.resolve()
       .then(() =>
-        initial?.items === items ? initial.promise : recognize(s.scene, region, s.flattened()),
+        s.long
+          ? s.long.read(s.scene, items, current)
+          : initial?.items === items
+            ? initial.promise
+            : recognize(s.scene, region, s.flattened()),
       )
       .then((data) => {
         if (!current()) return
@@ -79,7 +83,11 @@ export function Reader({ s }: { s: Session }) {
       w = el.offsetWidth,
       h = el.offsetHeight
     const p = placement({ ...r, x: r.x - v.x, y: r.y - v.y }, w, h, v.w, v.h)
-    const pos = dock.current ?? { x: p.left + v.x, y: p.top + v.y }
+    const pos =
+      dock.current ??
+      (s.long
+        ? { x: v.x + (v.w - w) / 2, y: v.y + v.h - h - 10 }
+        : { x: p.left + v.x, y: p.top + v.y })
     el.style.left = clamp(pos.x, v.x + 2, Math.max(v.x + 2, v.x + v.w - w - 2)) + 'px'
     el.style.top = clamp(pos.y, v.y + 2, Math.max(v.y + 2, v.y + v.h - h - 2)) + 'px'
   })
@@ -147,13 +155,20 @@ export function Reader({ s }: { s: Session }) {
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   })
+  const tile = s.long?.current.tile.bounds
+  const visible = (l: Line) =>
+    !tile ||
+    ((l.x + l.w / 2) * region.w >= tile.x &&
+      (l.x + l.w / 2) * region.w < tile.x + tile.w &&
+      (l.y + l.h / 2) * region.h >= tile.y &&
+      (l.y + l.h / 2) * region.h < tile.y + tile.h)
   function point(e: React.PointerEvent) {
     return { x: clamp((e.clientX - r.x) / r.w, 0, 1), y: clamp((e.clientY - r.y) / r.h, 0, 1) }
   }
   function move(e: React.PointerEvent) {
     if (!start.current || !lines) return
     const b = rect(start.current, point(e))
-    const hits = intersecting(lines, b)
+    const hits = intersecting(lines, b).filter((i) => visible(lines[i]))
     if (hits.length === 1 && b.w * r.w > 3) {
       const line = lines[hits[0]]
       if (
@@ -205,7 +220,7 @@ export function Reader({ s }: { s: Session }) {
           }
           setEdit(undefined)
           const p = point(e)
-          const hits = intersecting(lines!, { ...p, w: 0, h: 0 })
+          const hits = intersecting(lines!, { ...p, w: 0, h: 0 }).filter((i) => visible(lines![i]))
           if ((e.ctrlKey || e.metaKey) && hits.length) {
             const i = hits[0]
             select(picked.includes(i) ? picked.filter((n) => n !== i) : [...picked, i])
@@ -227,19 +242,22 @@ export function Reader({ s }: { s: Session }) {
         }}
       >
         <div className="readarea" style={{ left: r.x, top: r.y, width: r.w, height: r.h }}>
-          {lines?.map((line, i) => (
-            <span
-              key={i}
-              className="readline"
-              title={line.text}
-              data-on={!part && picked.includes(i)}
-              style={relative(line)}
-            >
-              {part && picked[0] === i && (
-                <i style={{ left: part.left * 100 + '%', width: part.width * 100 + '%' }} />
-              )}
-            </span>
-          ))}
+          {lines?.map(
+            (line, i) =>
+              visible(line) && (
+                <span
+                  key={i}
+                  className="readline"
+                  title={line.text}
+                  data-on={!part && picked.includes(i)}
+                  style={relative(line)}
+                >
+                  {part && picked[0] === i && (
+                    <i style={{ left: part.left * 100 + '%', width: part.width * 100 + '%' }} />
+                  )}
+                </span>
+              ),
+          )}
           {box && <i className="readbox" style={relative(box)} />}
         </div>
       </div>

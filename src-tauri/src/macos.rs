@@ -71,3 +71,58 @@ pub fn grab() -> Result<crate::geometry::Capture, String> {
         _ => Err("系统未及时返回画面，请重新截图".into()),
     }
 }
+
+extern "C" {
+    fn az_scroll_start(area: Rect) -> *mut c_void;
+    fn az_scroll_check(handle: *mut c_void) -> bool;
+    fn az_scroll_read(handle: *mut c_void, ctx: *mut c_void, emit: Pixels) -> bool;
+    fn az_scroll_wheel(handle: *mut c_void, x: i32, y: i32, horizontal: bool) -> bool;
+    fn az_scroll_stop(handle: *mut c_void);
+}
+// Owned retained Objective-C stream. Access is serialized by the session lock.
+pub struct ScrollSource(usize);
+impl Drop for ScrollSource {
+    fn drop(&mut self) {
+        unsafe { az_scroll_stop(self.0 as *mut c_void) }
+    }
+}
+impl ScrollSource {
+    pub fn open(w: &crate::View, _full: Rect, area: Rect, dock: Rect) -> Result<Self, String> {
+        place(w, dock)?;
+        let handle = unsafe { az_scroll_start(area) };
+        if handle.is_null() {
+            return Err("无法启动滚动采集，请检查屏幕录制权限和选区".into());
+        }
+        Ok(Self(handle as usize))
+    }
+    pub fn check(&self) -> Result<(), String> {
+        if unsafe { az_scroll_check(self.0 as *mut c_void) } {
+            Ok(())
+        } else {
+            Err("原窗口已移动或被遮挡，请恢复窗口后继续".into())
+        }
+    }
+    pub fn sample(&self) -> Result<Tile, String> {
+        let mut b = Buffer::default();
+        if !unsafe {
+            az_scroll_read(
+                self.0 as *mut c_void,
+                (&mut b as *mut Buffer).cast(),
+                pixels,
+            )
+        } {
+            return Err("滚动画面暂不可用，请重试".into());
+        }
+        b.frames.pop().ok_or_else(|| "没有新的滚动画面".into())
+    }
+    pub fn wheel(&self, x: i32, y: i32, horizontal: bool) -> Result<(), String> {
+        if unsafe { az_scroll_wheel(self.0 as *mut c_void, x, y, horizontal) } {
+            Ok(())
+        } else {
+            Err("请保持目标窗口在前台，并在设置里允许辅助功能。也可手动滚动".into())
+        }
+    }
+}
+pub fn reset_scroll(w: &crate::View, full: Rect) -> Result<(), String> {
+    place(w, full)
+}

@@ -37,7 +37,7 @@ const pages = ['工作台', '贴图', '历史', '设置']
 const titles = ['截图', '剪贴板贴图', '恢复贴图']
 const hints = [
   ['拖动', '框选区域，单击选中控件或窗口'],
-  ['O', '识别文字，拖动框选后复制'],
+  ['L / O', '长截图 / 识别文字'],
   [command + ' + T', '将当前选区贴到桌面'],
   ['滚轮', '缩放贴图，按住 ' + command + ' 调透明度'],
 ]
@@ -398,7 +398,7 @@ export function Home() {
           </span>
         )}
         <span className="split" />
-        M3 · 开发版
+        M4 · 开发版
       </footer>
       {message && (
         <div className="toast" role="status">

@@ -9,6 +9,7 @@ export type Scene = {
   tiles: Tile[]
   cursor: [number, number]
   pin: boolean
+  long?: boolean
   card?: string | null
   restored?: boolean
   cardOpacity?: number

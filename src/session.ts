@@ -1,3 +1,4 @@
+import type { LongImage } from './longImage'
 import { invoke } from '@tauri-apps/api/core'
 import { packPin, scaleFor } from './model'
 import {
@@ -38,7 +39,7 @@ export const bindings: Partial<Record<string, Tool>> = {
   v: 'select',
   r: 'rect',
   i: 'ellipse',
-  l: 'line',
+  g: 'line',
   a: 'arrow',
   p: 'pen',
   h: 'highlighter',
@@ -56,7 +57,13 @@ type Gesture = {
   edge?: string
 }
 type ToolPrefs = Partial<Record<Tool, Style>>
-export type Props = { scene: Scene; rasters: Raster[]; prefs: Settings; release: () => void }
+export type Props = {
+  long?: LongImage
+  scene: Scene
+  rasters: Raster[]
+  prefs: Settings
+  release: () => void
+}
 export class Session {
   scene: Scene
   rasters: Raster[]
@@ -71,6 +78,43 @@ export class Session {
   // One frozen scene owns the cache. A fresh capture always starts empty.
   candidates = new Map<string, Rect[]>()
   reading = false
+  scrolling = false
+  long?: LongImage
+  beginScroll() {
+    if (!this.region || this.pin || this.busy || this.gesture || this.long || this.scrolling) return
+    this.finishText()
+    this.stopProbe()
+    this.menu = undefined
+    this.panel = false
+    this.scrolling = true
+    this.render()
+  }
+  dismissEditor() {
+    if (this.busy) return
+    if (this.long) {
+      this.long.back()
+      return
+    }
+    void this.close()
+  }
+  async page(index: number) {
+    const doc = this.long
+    if (!doc || this.busy || this.gesture || index < 0 || index >= doc.parts || index === doc.page)
+      return
+    this.finishText()
+    this.busy = true
+    this.render()
+    try {
+      await doc.load(index)
+      this.rasters = [doc.current]
+      this.selected = undefined
+    } catch (e) {
+      this.tip(e)
+    } finally {
+      this.busy = false
+      this.render()
+    }
+  }
   quickRead?: 'copy' | 'select'
   prepared = false
   initialRead?: { items: Mark[]; promise: Promise<Line[]> }
@@ -116,13 +160,14 @@ export class Session {
     this.release = release
     this.render = render
     this.pin = s.pin
+    this.long = props.long
     this.edit = !s.pin
     this.snap = prefs.snap
     this.controls = !prefs.window_only
     this.favorites = prefs.tools?.length ? prefs.tools : defaultTools
     this.space = s.pin ? s.tiles[0].bounds : s.bounds
     this.point = s.pin ? { x: 0, y: 0 } : { x: s.cursor[0], y: s.cursor[1] }
-    this.region = s.pin ? this.space : undefined
+    this.region = s.pin || this.long ? this.space : undefined
     this.history = s.model?.history ?? empty()
     this.normal = s.model?.normal ?? this.space.w
     this.zoom = s.model?.zoom ?? s.bounds.w / this.normal
@@ -219,7 +264,7 @@ export class Session {
     const base = this.original()
     if (!this.history.items.length) return base
     const image = document.createElement('canvas')
-    paint(image, base, this.area, this.history.items)
+    paint(image, base, this.long?.current.tile.bounds ?? this.area, this.history.items)
     return image
   }
   checkpoint = () => {
@@ -240,9 +285,13 @@ export class Session {
     return this.gesture?.mode === 'draw' ? [...list, d] : list.map((m) => (m.id === d.id ? d : m))
   }
   get k() {
-    return innerWidth / this.space.w
+    return this.long?.scale ?? innerWidth / this.space.w
   }
   view(p: Point) {
+    if (this.long) {
+      const o = this.long.origin
+      return { x: o.x + p.x * this.k, y: o.y + p.y * this.k }
+    }
     return {
       x: (p.x - this.space.x) * this.k,
       y: ((p.y - this.space.y) * innerHeight) / this.space.h,
@@ -252,6 +301,7 @@ export class Session {
     return rect(this.view(r), this.view(end(r)))
   }
   locate(e: { clientX: number; clientY: number }) {
+    if (this.long) return this.long.locate({ x: e.clientX, y: e.clientY })
     return {
       x: this.space.x + Math.round(clamp(e.clientX / innerWidth, 0, 1) * this.space.w),
       y: this.space.y + Math.round(clamp(e.clientY / innerHeight, 0, 1) * this.space.h),
@@ -276,7 +326,7 @@ export class Session {
   original() {
     const r = this.area,
       key = [r.x, r.y, r.w, r.h].join()
-    if (this.pin) return this.rasters[0].canvas
+    if (this.pin || this.long) return this.rasters[0].canvas
     if (this.base?.key !== key) this.base = { key, canvas: baseImage(this.scene, this.rasters, r) }
     return this.base.canvas
   }
@@ -305,22 +355,41 @@ export class Session {
       }
     }
   }
-  async publish(action: Action) {
+  async publish(action: Action, part = false) {
     if (this.busy || this.closing || this.gesture) return
     this.finishText()
+    const doc = this.long
+    if (doc && doc.parts > 1 && (action === 'copy' || action === 'pin') && !part) {
+      doc.confirm = action
+      this.render()
+      return
+    }
     this.busy = true
     this.menu = undefined
     this.render()
     try {
-      const r = this.area
-      const model =
-        action === 'pin'
-          ? { history: localize(this.history, r), opacity: 1, normal: r.w, compact: false, zoom: 1 }
-          : undefined
-      const image = model ? this.original() : this.flattened()
-      const msg = await output(this.scene, action, r, image, model)
+      let msg: string
+      if (doc && doc.parts > 1 && (action === 'save' || action === 'quick')) {
+        msg = await doc.save(action, this.history.items, this.render)
+      } else {
+        const r = doc?.current.tile.bounds ?? this.area
+        const model =
+          action === 'pin'
+            ? {
+                history: part ? empty() : localize(this.history, r),
+                opacity: 1,
+                normal: r.w,
+                compact: false,
+                zoom: 1,
+              }
+            : undefined
+        const image = model && !part ? this.original() : this.flattened()
+        const at = doc ? { ...r, x: doc.monitor.x, y: doc.monitor.y } : r
+        msg = await output(this.scene, action, at, image, model)
+      }
       this.busy = false
-      if (msg && !this.pin) await this.close()
+      if (part && msg) this.tip(action === 'pin' ? '本段已贴到桌面' : '已复制当前分段')
+      else if (msg && !this.pin) await this.close()
       else if (msg) this.tip(action === 'copy' ? msg : '已保存')
     } catch (e) {
       if (describe(e) !== 'expired') this.tip(e)
@@ -419,7 +488,7 @@ export class Session {
     }
   }
   edge(p: Point) {
-    return !this.pin && this.region
+    return !this.long && !this.pin && this.region
       ? handles(this.region).find(([, v]) => distance(p, v) * this.k < 7)?.[0]
       : undefined
   }
@@ -432,6 +501,7 @@ export class Session {
   }
   get cursor() {
     if (this.busy) return 'progress'
+    if (this.long && this.dragStart) return 'grabbing'
     if (!this.edit || this.draggingSpace) return 'grab'
     if (this.endpoint(this.point)) return 'crosshair'
     const edge = this.edge(this.point)
@@ -470,6 +540,11 @@ export class Session {
     this.stopProbe()
     const p = (this.point = this.locate(e)),
       r = this.area
+    if (
+      this.long &&
+      !contains(this.viewRect(this.long.current.tile.bounds), { x: e.clientX, y: e.clientY })
+    )
+      return
     if (this.pin && (!this.edit || this.draggingSpace)) {
       this.dragStart = { x: e.clientX, y: e.clientY }
       e.currentTarget.setPointerCapture(e.pointerId)
@@ -499,7 +574,8 @@ export class Session {
       this.gesture = { ...initial, mode: 'translate', mark: found }
     } else if (this.tool === 'select' || this.draggingSpace) {
       this.selected = undefined
-      if (!this.pin) this.gesture = { ...initial, mode: 'move' }
+      if (this.long) this.dragStart = { x: e.clientX, y: e.clientY }
+      else if (!this.pin) this.gesture = { ...initial, mode: 'move' }
     } else {
       this.selected = undefined
       const mark: Mark = { ...this.style, id: ++this.seq, a: p, b: p, kind: this.tool }
@@ -527,6 +603,12 @@ export class Session {
   move(e: { clientX: number; clientY: number; shiftKey: boolean }) {
     if (this.busy || this.closing) return
     if (this.dragStart) {
+      if (this.long) {
+        this.long.move(this.dragStart.x - e.clientX, this.dragStart.y - e.clientY)
+        this.dragStart = { x: e.clientX, y: e.clientY }
+        this.frame()
+        return
+      }
       if (distance(this.dragStart, { x: e.clientX, y: e.clientY }) >= 3) {
         this.dragStart = undefined
         void win.startDragging().catch(this.tip)
@@ -645,7 +727,8 @@ export class Session {
       this.tool = 'select'
     } else if (this.tool !== 'select' || this.selected !== undefined) {
       this.choose('select')
-    } else if (!this.pin && this.region && !this.history.items.length) this.region = undefined
+    } else if (this.long) this.dismissEditor()
+    else if (!this.pin && this.region && !this.history.items.length) this.region = undefined
     else void this.close()
     this.render()
   }
@@ -697,9 +780,20 @@ export class Session {
     }
   }
   wheel = (e: WheelEvent) => {
+    if (this.scrolling) return
     if (e.target instanceof Element && e.target.closest('.readbar')) return
     e.preventDefault()
-    if (this.busy || this.gesture || this.typing || !e.deltaY) return
+    if (this.busy || this.gesture || this.typing || this.long?.confirm) return
+    if (this.long) {
+      const doc = this.long
+      const step = (e.deltaY || e.deltaX) * (e.deltaMode ? 32 : 1)
+      if (e.ctrlKey || e.metaKey) doc.zoom({ x: e.clientX, y: e.clientY }, step)
+      else if (e.shiftKey) doc.move(doc.horizontal ? 0 : step, doc.horizontal ? step : 0)
+      else doc.pan(step)
+      this.frame()
+      return
+    }
+    if (!e.deltaY) return
     const d = e.deltaY < 0 ? 1 : -1
     if (!this.region && this.levels.length && !this.bypass) {
       this.level = clamp(this.level + d, 0, this.levels.length - 1)
@@ -715,6 +809,14 @@ export class Session {
       this.scale(this.zoom * (d > 0 ? 1.1 : 1 / 1.1), { x: e.clientX, y: e.clientY })
   }
   key = (e: KeyboardEvent) => {
+    if (this.scrolling) return
+    if (this.long?.confirm) {
+      if (e.key === 'Escape') {
+        this.long.confirm = undefined
+        this.render()
+      }
+      return
+    }
     if (
       e.isComposing ||
       e.keyCode === 229 ||
@@ -742,17 +844,28 @@ export class Session {
     if (this.busy) return
     if (k === 'escape') {
       if (this.gesture || this.menu || this.panel || (this.pin && this.edit)) this.cancel()
-      else void this.close()
+      else this.dismissEditor()
       return
     }
     if (this.gesture) return
+    if (this.long && (k === 'pageup' || k === 'pagedown')) {
+      const d = k === 'pageup' ? -1 : 1
+      if (this.long.parts > 1) void this.page(this.long.page + d)
+      else {
+        this.long.pan(d * (this.long.horizontal ? innerWidth : innerHeight) * 0.7)
+        this.render()
+      }
+      e.preventDefault()
+      return
+    }
     if (k === ' ') {
       this.draggingSpace = true
       this.render()
       e.preventDefault()
       return
     }
-    if (k === 'o' && !mod && !e.repeat) this.toggleRead()
+    if (k === 'l' && !mod && !e.repeat && !this.pin && !this.long) this.beginScroll()
+    else if (k === 'o' && !mod && !e.repeat) this.toggleRead()
     else if (this.pin && mod && k === 'a') this.toggleRead('select')
     else if (this.pin && !mod && e.shiftKey && k === 'c') this.toggleRead('copy')
     else if (k === 'tab' && this.edit && this.region) {
@@ -762,7 +875,7 @@ export class Session {
     } else if (k === 'enter' || (mod && k === 'c')) void this.publish('copy')
     else if (mod && k === 's') void this.publish(e.shiftKey ? 'quick' : 'save')
     else if (mod && k === 't' && !this.pin) void this.publish('pin')
-    else if (mod && k === 'a' && !this.pin) {
+    else if (mod && k === 'a' && !this.pin && !this.long) {
       const monitor = target(this.scene, this.point, false)
       this.region =
         this.region && JSON.stringify(this.region) === JSON.stringify(monitor)

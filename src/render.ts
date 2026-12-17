@@ -77,13 +77,25 @@ function filter(ctx: Ctx, m: Mark, region: Rect) {
   if (!r) return
   const xk = ctx.canvas.width / region.w,
     yk = ctx.canvas.height / region.h
-  const x = Math.round((r.x - region.x) * xk),
-    y = Math.round((r.y - region.y) * yk)
-  const w = Math.min(ctx.canvas.width - x, Math.round(r.w * xk)),
-    h = Math.min(ctx.canvas.height - y, Math.round(r.h * yk))
-  if (w < 1 || h < 1) return
+  // Anchor the sampling grid to the mark, even when a long export renders
+  // only one stripe with a halo. Adjacent stripes must use identical cells.
+  const full = box(m)
   const unit = Math.max(3, Math.floor((m.size + 3) * xk * 1.6))
-  const small = canvas(Math.max(1, Math.ceil(w / unit)), Math.max(1, Math.ceil(h / unit)))
+  function grid(origin: number, extent: number, edge: number) {
+    const cells = Math.max(1, Math.ceil(extent / unit))
+    const size = extent / cells
+    const start = Math.max(0, Math.floor(-origin / size))
+    const count = Math.min(cells, Math.ceil((edge - origin) / size)) - start
+    return { position: origin + start * size, extent: count * size, count }
+  }
+  const gx = grid((full.x - region.x) * xk, full.w * xk, ctx.canvas.width)
+  const gy = grid((full.y - region.y) * yk, full.h * yk, ctx.canvas.height)
+  if (gx.count < 1 || gy.count < 1) return
+  const x = gx.position,
+    y = gy.position,
+    w = gx.extent,
+    h = gy.extent
+  const small = canvas(gx.count, gy.count)
   const sc = small.getContext('2d')!
   sc.imageSmoothingQuality = 'high'
   sc.drawImage(ctx.canvas, x, y, w, h, 0, 0, small.width, small.height)

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { ScrollCapture, DocumentBar } from './ScrollCapture'
 import { Reader } from './Reader'
 import { describe, output as sendOutput, recognize, useEvent } from './bridge'
 import { box, clamp, handles, rasterSize, textSize, type Rect } from './model'
@@ -163,18 +164,18 @@ export function Editor(props: Props) {
       parent.appendChild(canvas)
     }
     return () => parent.replaceChildren()
-  }, [s])
+  }, [s, s.rasters])
   useLayoutEffect(() => {
     const old = previous.current
     previous.current = s.draft
     if (!showPaint || !output.current) return
     const patch = old && s.draft && old.id === s.draft.id ? damage(old, s.draft) : undefined
     try {
-      paint(output.current, s.original(), r, s.items, patch)
+      paint(output.current, s.original(), s.long?.current.tile.bounds ?? r, s.items, patch)
     } catch (e) {
       s.tip(e)
     }
-  }, [s, s.history, s.draft, s.typing, showPaint, r.x, r.y, r.w, r.h])
+  }, [s, s.rasters, s.history, s.draft, s.typing, showPaint, r.x, r.y, r.w, r.h])
   useEvent('tauri://move', () => {
     if (s.pin) schedule()
   })
@@ -187,7 +188,9 @@ export function Editor(props: Props) {
     if (s.pin) schedule()
     return () => clearTimeout(timer.current)
   }, [s, s.history, s.opacity, s.compact, s.zoom])
-  useEvent('close-pin', () => void s.close())
+  useEvent('close-pin', () => {
+    if (!s.scrolling) void s.close()
+  })
   useEvent('recover', () => {
     s.pass = false
     s.menu = undefined
@@ -206,38 +209,44 @@ export function Editor(props: Props) {
     window.addEventListener('resize', s.frame)
     window.addEventListener('blur', blur)
     window.addEventListener('wheel', s.wheel, { passive: false })
-    void invoke('present', { id: s.scene.id })
-      .then(() => {
-        if (!s.pin) {
-          s.probe()
-          return
-        }
-        if (!s.scene.restored && props.prefs.history?.limit !== 0) {
-          try {
-            // Send one flattened frame for both the text layer and the history index.
-            if (!props.prefs.manual_ocr) {
-              const promise = recognize(s.scene, s.area, s.flattened(), true)
-              s.initialRead = { items: s.history.items, promise }
-              void promise.catch(() => {
-                /* Shown by Reader if the user opens it. */
-              })
-            } else {
-              void sendOutput(s.scene, 'record', s.area, s.flattened()).catch((e) => {
-                if (describe(e) !== 'expired') s.tip(e)
-              })
-            }
-          } catch (e) {
-            s.tip(e)
+    if (s.long) {
+      const action = s.long.action
+      if (action === 'ocr' || action === 'text')
+        s.toggleRead(action === 'text' ? 'copy' : undefined)
+      else if (action !== 'edit') void s.publish(action)
+    } else
+      void invoke('present', { id: s.scene.id })
+        .then(() => {
+          if (!s.pin) {
+            s.probe()
+            return
           }
-        }
-        s.prepared = true
-        s.render()
-      })
-      .catch((e) => {
-        if (describe(e) !== 'expired')
-          void invoke('failed', { id: s.scene.id, message: describe(e) })
-        s.release()
-      })
+          if (!s.scene.restored && props.prefs.history?.limit !== 0) {
+            try {
+              // Send one flattened frame for both the text layer and the history index.
+              if (!props.prefs.manual_ocr) {
+                const promise = recognize(s.scene, s.area, s.flattened(), true)
+                s.initialRead = { items: s.history.items, promise }
+                void promise.catch(() => {
+                  /* Shown by Reader if the user opens it. */
+                })
+              } else {
+                void sendOutput(s.scene, 'record', s.area, s.flattened()).catch((e) => {
+                  if (describe(e) !== 'expired') s.tip(e)
+                })
+              }
+            } catch (e) {
+              s.tip(e)
+            }
+          }
+          s.prepared = true
+          s.render()
+        })
+        .catch((e) => {
+          if (describe(e) !== 'expired')
+            void invoke('failed', { id: s.scene.id, message: describe(e) })
+          s.release()
+        })
     return () => {
       window.removeEventListener('keydown', s.key)
       window.removeEventListener('keyup', s.key)
@@ -249,12 +258,14 @@ export function Editor(props: Props) {
       clearTimeout(s.messageTimer)
     }
   }, [s])
-  const crop = s.pin ? { x: 0, y: 0, w, h } : s.viewRect(r)
+  const crop = s.pin ? { x: 0, y: 0, w, h } : s.viewRect(s.long?.current.tile.bounds ?? r)
   const v = viewport(s)
   return (
     <div
       className={'editor ' + (s.pin ? 'pinned' : 'shot') + (s.busy ? ' busy' : '')}
       data-session={s.scene.id}
+      data-long={!!s.long}
+      data-scrolling={s.scrolling}
     >
       <div
         className="stage"
@@ -272,20 +283,30 @@ export function Editor(props: Props) {
           <div
             ref={background}
             className="frozen"
-            style={{ visibility: s.pin && showPaint ? 'hidden' : 'visible' }}
+            style={{
+              ...(s.long ? position(crop) : {}),
+              visibility: (s.pin || s.long) && showPaint ? 'hidden' : 'visible',
+            }}
           />
           {showPaint && <canvas className="composite" ref={output} style={position(crop)} />}
         </div>
-        {!s.pin && <Selection s={s} />}
+        {!s.pin && !s.long && <Selection s={s} />}
         <Focus s={s} />
       </div>
+      {s.scrolling && <ScrollCapture s={s} prefs={props.prefs} Editor={Editor} />}
+      {s.long && <DocumentBar s={s} />}
       {s.typing && <Input s={s} />}
       {(s.reading || (s.prepared && !s.edit && !s.compact && !props.prefs.manual_ocr)) && (
         <Reader s={s} />
       )}
-      {!s.reading && s.region && s.edit && !s.gesture && !s.typing && !s.menu && !s.hideBar && (
-        <Toolbar s={s} />
-      )}
+      {!s.scrolling &&
+        !s.reading &&
+        s.region &&
+        s.edit &&
+        !s.gesture &&
+        !s.typing &&
+        !s.menu &&
+        !s.hideBar && <Toolbar s={s} />}
       {!s.reading && s.pin && <PinControls s={s} />}
       {(s.notice || s.busy) && (
         <div
@@ -293,7 +314,7 @@ export function Editor(props: Props) {
           className="toast"
           style={{ left: v.x + v.w / 2, top: v.y + Math.max(0, v.h - 60), bottom: 'auto' }}
         >
-          {s.notice || '正在处理…'}
+          {s.long?.saving || s.notice || '正在处理…'}
         </div>
       )}
     </div>

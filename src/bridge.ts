@@ -54,7 +54,13 @@ async function packet(
     h: Math.max(1, Math.round(at.h)),
   }
   const meta = new TextEncoder().encode(
-    JSON.stringify({ id: scene.id, action, at: bounds, model: model ? packPin(model) : undefined }),
+    JSON.stringify({
+      id: scene.id,
+      action,
+      at: bounds,
+      long: scene.long,
+      model: model ? packPin(model) : undefined,
+    }),
   )
   const len = new ArrayBuffer(4)
   new DataView(len).setUint32(0, meta.length, true)

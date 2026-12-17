@@ -189,3 +189,169 @@ size_t az_controls(Bounds root,int32_t x,int32_t y,Bounds *items,size_t limit){
         return count;
     }
 }
+
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+
+// Only the last complete frame is retained. Callbacks never hold Rust references.
+@interface AZScroll : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic,strong) SCStream *stream;
+@property(nonatomic,strong) id latest;
+@property(nonatomic,strong) dispatch_semaphore_t ready;
+@property(nonatomic) Bounds area;
+@property(nonatomic) pid_t pid;
+@property(nonatomic) CGWindowID windowID;
+@property(nonatomic) CGRect initial;
+@property(atomic) BOOL stopped;
+@end
+@implementation AZScroll
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
+        ofType:(SCStreamOutputType)type {
+    if (self.stopped || type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample,NO);
+    NSDictionary *info = attachments.firstObject;
+    if (!info || [info[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
+    CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
+    if (!image) return;
+    @synchronized(self) {
+        if (!self.latest) dispatch_semaphore_signal(self.ready);
+        self.latest = (__bridge id)image;
+    }
+}
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    self.stopped = YES;
+    dispatch_semaphore_signal(self.ready);
+}
+@end
+
+static CGWindowID target_at(CGPoint p, pid_t *pid, CGRect *windowRect) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+    for (NSDictionary *item in windows) {
+        if ([item[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+        CGRect rect;
+        if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)item[(__bridge NSString *)kCGWindowBounds],&rect)
+            && CGRectContainsPoint(rect,p)) {
+            if (windowRect) *windowRect=rect;
+            *pid = [item[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+            return [item[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        }
+    }
+    return 0;
+}
+static CGPoint midpoint(Bounds r) { return CGPointMake(r.x+r.w*.5,r.y+r.h*.5); }
+static void stop_scroll(AZScroll *obj) {
+    obj.stopped = YES;
+    SCStream *stream = obj.stream;
+    obj.stream = nil;
+    [stream stopCaptureWithCompletionHandler:^(NSError *error){}];
+}
+void *az_scroll_start(Bounds area) {
+    @autoreleasepool {
+        AZScroll *obj = [AZScroll new];
+        obj.area = area;
+        pid_t pid = 0;
+        CGRect initial=CGRectZero;
+        obj.windowID = target_at(midpoint(area),&pid,&initial);
+        obj.initial=initial;
+        if (!obj.windowID || pid<=0 || pid==getpid()) return NULL;
+        obj.pid = pid;
+        obj.ready = dispatch_semaphore_create(0);
+        dispatch_semaphore_t loaded = dispatch_semaphore_create(0);
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC);
+        __block SCShareableContent *content = nil;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+            completionHandler:^(SCShareableContent *c,NSError *error) {
+                content=c; dispatch_semaphore_signal(loaded);
+            }];
+        if (dispatch_semaphore_wait(loaded,deadline)) return NULL;
+        CGRect region = CGRectMake(area.x,area.y,area.w,area.h);
+        for (SCDisplay *display in content.displays) {
+            if (!CGRectContainsRect(display.frame,region)) continue;
+            NSMutableArray *own = [NSMutableArray array];
+            for (SCWindow *window in content.windows)
+                if (window.owningApplication.processID==getpid()) [own addObject:window];
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:own];
+            SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+            cfg.sourceRect = CGRectOffset(region,-display.frame.origin.x,-display.frame.origin.y);
+            CGFloat k = MAX(1,filter.pointPixelScale);
+            cfg.width = (size_t)round(k*area.w);
+            cfg.height = (size_t)round(k*area.h);
+            if (cfg.width*cfg.height>16777216) return NULL;
+            cfg.minimumFrameInterval = CMTimeMake(1,20);
+            cfg.queueDepth = 3;
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.showsCursor = NO;
+            obj.stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:obj];
+            dispatch_queue_t queue = dispatch_queue_create("com.azi36.azscreen.scroll",DISPATCH_QUEUE_SERIAL);
+            NSError *error = nil;
+            if (![obj.stream addStreamOutput:obj type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error]) {
+                stop_scroll(obj);return NULL;
+            }
+            [obj.stream startCaptureWithCompletionHandler:^(NSError *e){
+                if (e) {obj.stopped=YES;dispatch_semaphore_signal(obj.ready);}
+            }];
+            if (dispatch_semaphore_wait(obj.ready,deadline) || obj.stopped) {
+                stop_scroll(obj);return NULL;
+            }
+            return (__bridge_retained void *)obj;
+        }
+        return NULL;
+    }
+}
+bool az_scroll_check(void *handle) {
+    @autoreleasepool {
+        AZScroll *obj=(__bridge AZScroll *)handle;
+        pid_t pid=0;
+        CGRect current=CGRectZero;
+        return !obj.stopped && target_at(midpoint(obj.area),&pid,&current)==obj.windowID &&
+               pid==obj.pid && CGRectEqualToRect(obj.initial,current);
+    }
+}
+bool az_scroll_read(void *handle,void *ctx,EmitFrame emit) {
+    @autoreleasepool {
+        AZScroll *obj=(__bridge AZScroll *)handle;
+        CVPixelBufferRef image=NULL;
+        @synchronized(obj) {
+            if (obj.stopped||!obj.latest) return false;
+            image=CVPixelBufferRetain((__bridge CVPixelBufferRef)obj.latest);
+        }
+        if (CVPixelBufferLockBaseAddress(image,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess){
+            CVPixelBufferRelease(image);return false;
+        }
+        size_t w=CVPixelBufferGetWidth(image),h=CVPixelBufferGetHeight(image);
+        const uint8_t *base=CVPixelBufferGetBaseAddress(image);
+        size_t stride=CVPixelBufferGetBytesPerRow(image);
+        uint8_t *rgba=base && w*h<=16777216 ? malloc(w*h*4) : NULL;
+        if (rgba) {
+            for (size_t y=0;y<h;y++) for (size_t x=0;x<w;x++) {
+                const uint8_t *p=base+y*stride+x*4;
+                uint8_t *d=rgba+(y*w+x)*4;
+                d[0]=p[2];d[1]=p[1];d[2]=p[0];d[3]=255;
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(image);
+        bool ok=rgba && emit(ctx,obj.area,w,h,rgba);
+        free(rgba);return ok;
+    }
+}
+bool az_scroll_wheel(void *handle,int32_t x,int32_t y,bool horizontal) {
+    @autoreleasepool {
+        AZScroll *obj=(__bridge AZScroll *)handle;
+        pid_t pid=0, front=(pid_t)az_foreground();
+        CGPoint point=CGPointMake(x,y);
+        if (!AXIsProcessTrusted() || obj.stopped || (front!=obj.pid && front!=getpid()) ||
+            target_at(point,&pid,NULL)!=obj.windowID || pid!=obj.pid) return false;
+        int32_t step=MIN(160,MAX(12,(horizontal?obj.area.w:obj.area.h)/4));
+        CGEventRef e=CGEventCreateScrollWheelEvent(NULL,kCGScrollEventUnitPixel,2,horizontal?0:-step,horizontal?-step:0);
+        if (!e) return false;
+        CGEventSetLocation(e,point);
+        CGEventPostToPid(obj.pid,e);
+        CFRelease(e);
+        return true;
+    }
+}
+void az_scroll_stop(void *handle) {
+    @autoreleasepool { AZScroll *obj=CFBridgingRelease(handle);stop_scroll(obj); }
+}
