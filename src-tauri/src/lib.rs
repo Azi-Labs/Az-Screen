@@ -1,0 +1,642 @@
+#[cfg(windows)]
+pub fn probe() -> Result<usize, String> {
+    Ok(platform::grab()?.0.len())
+}
+mod geometry;
+mod io;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+mod settings;
+#[cfg(feature = "smoke")]
+mod smoke;
+
+use geometry::{Rect, Scene, Tile};
+use serde_json::{json, Value};
+use settings::{configure, settings, Settings};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+        Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use tauri::{
+    menu::MenuBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow as View, WebviewWindowBuilder,
+};
+
+#[derive(Default)]
+struct Status {
+    last_dir: Mutex<Option<std::path::PathBuf>>,
+    scenes: Mutex<HashMap<String, Scene>>,
+    closed: Mutex<Vec<Scene>>,
+    seq: AtomicU64,
+    active: AtomicU64,
+    focus: AtomicUsize,
+    prefs: Mutex<Settings>,
+    changing: Mutex<()>,
+    capture_lock: Mutex<()>,
+    copy_lock: Mutex<()>,
+    copy_seq: AtomicU64,
+    pending: Mutex<HashMap<u64, std::sync::mpsc::SyncSender<()>>>,
+}
+impl Status {
+    fn next(&self) -> u64 {
+        self.seq.fetch_add(1, SeqCst) + 1
+    }
+    fn check(&self, w: &View, id: u64) -> Result<(), String> {
+        if w.label() == "shot" && self.active.load(SeqCst) != id {
+            return Err("expired".into());
+        }
+        if self
+            .scenes
+            .lock()
+            .unwrap()
+            .get(w.label())
+            .is_some_and(|s| s.id == id)
+        {
+            Ok(())
+        } else {
+            Err("expired".into())
+        }
+    }
+    fn remember(&self, scene: Scene) {
+        let mut closed = self.closed.lock().unwrap();
+        closed.push(scene);
+        while closed.len() > 1
+            && (closed.len() > 8
+                || closed.iter().map(|s| s.tiles[0].rgba.len()).sum::<usize>() > 128 * 1024 * 1024)
+        {
+            closed.remove(0);
+        }
+    }
+}
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+fn notice(app: &AppHandle, msg: &str) {
+    if msg == "expired" {
+        return;
+    }
+    #[cfg(feature = "smoke")]
+    if smoke::on() {
+        smoke::fail(msg)
+    }
+    show_main(app);
+    let _ = app.emit_to("main", "notice", msg);
+}
+fn overlay(app: &AppHandle, label: &str, pin: bool) -> tauri::Result<View> {
+    WebviewWindowBuilder::new(app, label, WebviewUrl::default())
+        .title(if pin {
+            "Az-Screen · 贴图"
+        } else {
+            "Az-Screen · 截图"
+        })
+        .inner_size(480., 320.)
+        .visible(false)
+        .focused(false)
+        .always_on_top(true)
+        .resizable(false)
+        .transparent(pin)
+        .accept_first_mouse(true)
+        .shadow(false)
+        .skip_taskbar(true)
+        .decorations(false)
+        .visible_on_all_workspaces(true)
+        .build()
+}
+fn begin(app: &AppHandle, id: u64, delay: bool) -> Result<(), String> {
+    let st = app.state::<Status>();
+    let _guard = st.capture_lock.lock().unwrap();
+    if st.active.load(SeqCst) != id {
+        return Ok(());
+    }
+    let foreground = platform::foreground();
+    let w = app.get_webview_window("shot").ok_or("取景窗口不可用")?;
+    let mut wait = false;
+    if w.is_visible().unwrap_or(false) {
+        w.hide().map_err(|e| e.to_string())?;
+        wait = true
+    } else {
+        st.focus.store(foreground, SeqCst);
+    }
+    if let Some(home) = app.get_webview_window("main") {
+        if home.is_visible().unwrap_or(false) {
+            home.hide().map_err(|e| e.to_string())?;
+            wait = true;
+        }
+    }
+    st.scenes.lock().unwrap().remove("shot");
+    if delay {
+        for _ in 0..60 {
+            if st.active.load(SeqCst) != id {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50))
+        }
+    } else if wait {
+        thread::sleep(Duration::from_millis(155))
+    }
+    if st.active.load(SeqCst) != id {
+        return Ok(());
+    }
+    let scene = Scene::snapshot(id)?;
+    if st.active.load(SeqCst) != id {
+        return Ok(());
+    }
+    platform::place(&w, scene.bounds)?;
+    st.scenes.lock().unwrap().insert("shot".to_string(), scene);
+    app.emit_to("shot", "scene", id)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+fn pin(app: &AppHandle, mut scene: Scene) -> Result<(), String> {
+    let label = format!("pin-{}", scene.id);
+    let screens = platform::displays();
+    if !screens
+        .iter()
+        .any(|s| s.intersection(scene.bounds).is_some())
+    {
+        if let Some(screen) = screens.first() {
+            scene.bounds = scene.bounds.fitted(*screen);
+        }
+    }
+    let st = app.state::<Status>();
+    let mut scenes = st.scenes.lock().unwrap();
+    if scenes.values().filter(|s| s.pin).count() >= 24 {
+        return Err("请先关闭部分贴图".into());
+    }
+    scenes.insert(label.clone(), scene);
+    drop(scenes);
+    if let Err(e) = overlay(app, &label, true) {
+        st.scenes.lock().unwrap().remove(&label);
+        return Err(e.to_string());
+    }
+    let _ = app.emit_to("main", "pins", ());
+    Ok(())
+}
+fn reveal(app: &AppHandle, label: Option<&str>) {
+    let screens = platform::displays();
+    for (key, w) in app.webview_windows() {
+        if !key.starts_with("pin-") || label.is_some_and(|s| key != s) {
+            continue;
+        }
+        let _ = w.set_ignore_cursor_events(false);
+        let _ = app.emit_to(key.as_str(), "recover", ());
+        if let Ok(b) = platform::bounds(&w) {
+            if let Some(screen) = screens
+                .iter()
+                .max_by_key(|s| s.intersection(b).map_or(0, |r| r.w * r.h))
+            {
+                let visible = screen.intersection(b);
+                if !visible.is_some_and(|r| r.w >= b.w.min(90) && r.h >= b.h.min(48)) {
+                    let _ = platform::place(&w, b.fitted(*screen));
+                }
+            }
+        }
+        let _ = w.show();
+        let _ = w.set_always_on_top(true);
+        if label.is_some() {
+            let _ = w.set_focus();
+        }
+    }
+}
+fn launch(app: &AppHandle, action: String) {
+    let app = app.clone();
+    let st = app.state::<Status>();
+    let id = st.next();
+    if matches!(action.as_str(), "capture" | "delay") {
+        st.active.store(id, SeqCst);
+    }
+    thread::spawn(move || {
+        let result = match action.as_str() {
+            "capture" | "delay" => begin(&app, id, action == "delay"),
+            "paste" => io::from_clipboard(id).and_then(|s| pin(&app, s)),
+            "restore" => {
+                let st = app.state::<Status>();
+                let saved = st.closed.lock().unwrap().pop();
+                if let Some(mut s) = saved {
+                    s.id = id;
+                    let result = pin(&app, s.clone());
+                    if result.is_err() {
+                        st.remember(s);
+                    }
+                    result
+                } else {
+                    Err("还没有关闭过贴图".into())
+                }
+            }
+            "rescue" => {
+                reveal(&app, None);
+                Ok(())
+            }
+            "home" => {
+                show_main(&app);
+                Ok(())
+            }
+            "quit" => {
+                app.exit(0);
+                Ok(())
+            }
+            _ => Err("未知操作".into()),
+        };
+        if let Err(e) = result {
+            notice(&app, &e)
+        }
+    });
+}
+#[tauri::command]
+fn action(app: AppHandle, kind: String) {
+    launch(&app, kind)
+}
+#[tauri::command]
+fn scene(window: View, state: State<'_, Status>) -> Option<Scene> {
+    state.scenes.lock().unwrap().get(window.label()).cloned()
+}
+#[tauri::command]
+async fn frame(
+    window: View,
+    state: State<'_, Status>,
+    id: u64,
+    index: usize,
+) -> Result<tauri::ipc::Response, String> {
+    state.check(&window, id)?;
+    let data = state
+        .scenes
+        .lock()
+        .unwrap()
+        .get(window.label())
+        .filter(|s| s.id == id)
+        .and_then(|s| s.tiles.get(index))
+        .ok_or("expired")?
+        .rgba
+        .clone();
+    Ok(tauri::ipc::Response::new(data.as_ref().clone()))
+}
+#[tauri::command]
+async fn shared_frame(
+    window: View,
+    state: State<'_, Status>,
+    id: u64,
+    index: usize,
+) -> Result<bool, String> {
+    state.check(&window, id)?;
+    #[cfg(windows)]
+    {
+        let data = state
+            .scenes
+            .lock()
+            .unwrap()
+            .get(window.label())
+            .filter(|s| s.id == id)
+            .and_then(|s| s.tiles.get(index))
+            .ok_or("expired")?
+            .rgba
+            .clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        window
+            .with_webview(move |view| {
+                let _ = tx.try_send(platform::share(view, id, index, &data).is_ok());
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = index;
+        Ok(false)
+    }
+}
+#[tauri::command]
+async fn present(window: View, state: State<'_, Status>, id: u64) -> Result<(), String> {
+    state.check(&window, id)?;
+    let (bounds, displays, pin) = {
+        let scenes = state.scenes.lock().unwrap();
+        let s = scenes
+            .get(window.label())
+            .filter(|s| s.id == id)
+            .ok_or("expired")?;
+        (s.bounds, s.displays.clone(), s.pin)
+    };
+    if !pin && platform::displays() != displays {
+        return Err("屏幕布局变化，请重新截图".into());
+    }
+    platform::place(&window, bounds)?;
+    state.check(&window, id)?;
+    #[cfg(feature = "smoke")]
+    if smoke::on() {
+        smoke::ready(&window, id, pin)?;
+        if let Some(tx) = state.pending.lock().unwrap().remove(&id) {
+            let _ = tx.try_send(());
+        }
+        return Ok(());
+    }
+    window.show().map_err(|e| e.to_string())?;
+    if !pin {
+        window.set_focus().map_err(|e| e.to_string())?;
+    }
+    if let Some(tx) = state.pending.lock().unwrap().remove(&id) {
+        let _ = tx.try_send(());
+    }
+    Ok(())
+}
+#[tauri::command]
+fn failed(window: View, app: AppHandle, id: u64, message: String) {
+    let st = app.state::<Status>();
+    if st.check(&window, id).is_err() {
+        return;
+    }
+    let _ = window.hide();
+    st.scenes.lock().unwrap().remove(window.label());
+    if window.label().starts_with("pin-") {
+        let _ = window.destroy();
+    }
+    notice(&app, &message);
+}
+#[tauri::command]
+async fn dismiss(
+    window: View,
+    app: AppHandle,
+    id: u64,
+    model: Option<Value>,
+) -> Result<(), String> {
+    let st = app.state::<Status>();
+    st.check(&window, id)?;
+    if window.label() == "shot" {
+        st.active
+            .compare_exchange(id, 0, SeqCst, SeqCst)
+            .map_err(|_| "expired")?;
+        window.hide().map_err(|e| e.to_string())?;
+        st.scenes.lock().unwrap().remove("shot");
+        #[cfg(feature = "smoke")]
+        if smoke::on() {
+            return Ok(());
+        }
+        platform::restore(st.focus.load(SeqCst));
+    } else {
+        let bounds = platform::bounds(&window)?;
+        let mut s = st
+            .scenes
+            .lock()
+            .unwrap()
+            .remove(window.label())
+            .ok_or("expired")?;
+        s.bounds = bounds;
+        s.model = model;
+        st.remember(s);
+        window.destroy().map_err(|e| e.to_string())?;
+        let _ = app.emit_to("main", "pins", ());
+    }
+    Ok(())
+}
+#[tauri::command]
+fn pins(state: State<'_, Status>) -> Value {
+    let mut v: Vec<_> = state
+        .scenes
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|s| s.pin)
+        .map(|s| (s.id, s.tiles[0].width, s.tiles[0].height))
+        .collect();
+    v.sort_unstable();
+    json!({"items":v,"closed":state.closed.lock().unwrap().len()})
+}
+#[tauri::command]
+fn manage_pin(app: AppHandle, id: u64, close: bool) {
+    let label = format!("pin-{id}");
+    if close {
+        let _ = app.emit_to(label, "close-pin", ());
+    } else {
+        reveal(&app, Some(&label));
+    }
+}
+#[tauri::command]
+fn pin_option(
+    window: View,
+    state: State<'_, Status>,
+    kind: String,
+    value: f64,
+    ax: f64,
+    ay: f64,
+) -> Result<(), String> {
+    if !window.label().starts_with("pin-") {
+        return Err("不是贴图窗口".into());
+    }
+    match kind.as_str() {
+        "pass" => window
+            .set_ignore_cursor_events(value > 0.)
+            .map_err(|e| e.to_string()),
+        "resize" => {
+            let b = platform::bounds(&window)?;
+            let width = value.round().clamp(24., 16384.) as i32;
+            let orig = state
+                .scenes
+                .lock()
+                .unwrap()
+                .get(window.label())
+                .ok_or("贴图已关闭")?
+                .tiles[0]
+                .bounds;
+            let height = ((width as f64 * orig.h as f64 / orig.w.max(1) as f64).round() as i32)
+                .clamp(1, 16384);
+            platform::place(
+                &window,
+                Rect {
+                    x: b.x + ((b.w - width) as f64 * ax.clamp(0., 1.)).round() as i32,
+                    y: b.y + ((b.h - height) as f64 * ay.clamp(0., 1.)).round() as i32,
+                    w: width,
+                    h: height,
+                },
+            )
+        }
+        _ => Err("贴图操作无效".into()),
+    }
+}
+#[tauri::command]
+async fn publish(
+    window: View,
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(raw) = request.body() else {
+        return Err("没有可用图像".into());
+    };
+    let (packet, png) = io::packet(raw)?;
+    let state = app.state::<Status>();
+    state.check(&window, packet.id)?;
+    let ticket = if packet.action == "copy" {
+        state.copy_seq.fetch_add(1, SeqCst) + 1
+    } else {
+        0
+    };
+    let png = png.to_vec();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Status>();
+        match packet.action.as_str() {
+            "copy" => {
+                let image = io::to_image(&png)?;
+                #[cfg(feature = "smoke")]
+                if smoke::on() {
+                    smoke::copied(&image);
+                }
+                let _serial = state.copy_lock.lock().unwrap();
+                if ticket != state.copy_seq.load(SeqCst) {
+                    return Err("expired".into());
+                }
+                state.check(&window, packet.id)?;
+                io::copy(&image)
+            }
+            "quick" => io::save(&app, &png, false),
+            "save" => {
+                let _ = window.set_always_on_top(false);
+                let result = io::save(&app, &png, true);
+                let _ = window.set_always_on_top(true);
+                result
+            }
+            "pin" => {
+                let image = io::to_image(&png)?;
+                let at = packet.at;
+                let tile = Tile::new(
+                    at,
+                    image.width() as usize,
+                    image.height() as usize,
+                    image.into_raw(),
+                )?;
+                state.check(&window, packet.id)?;
+                let id = state.next();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                state.pending.lock().unwrap().insert(id, tx);
+                let result = pin(&app, Scene::pin(id, tile, packet.model)).and_then(|_| {
+                    rx.recv_timeout(Duration::from_secs(6))
+                        .map_err(|_| "贴图未能及时显示，请重试".to_owned())
+                });
+                state.pending.lock().unwrap().remove(&id);
+                if let Err(e) = result {
+                    let label = format!("pin-{id}");
+                    state.scenes.lock().unwrap().remove(&label);
+                    if let Some(w) = app.get_webview_window(&label) {
+                        let _ = w.destroy();
+                    }
+                    return Err(e);
+                }
+                Ok("已贴图".into())
+            }
+            _ => Err("未知操作".into()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn copy_color(
+    window: View,
+    state: State<'_, Status>,
+    id: u64,
+    value: String,
+) -> Result<(), String> {
+    state.check(&window, id)?;
+    if value.len() > 40 {
+        return Err("颜色无效".into());
+    }
+    state.copy_seq.fetch_add(1, SeqCst);
+    let _serial = state.copy_lock.lock().unwrap();
+    arboard::Clipboard::new()
+        .and_then(|mut c| c.set_text(value))
+        .map_err(|e| e.to_string())
+}
+fn tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = MenuBuilder::new(app)
+        .text("capture", "截图")
+        .text("delay", "3 秒后截图")
+        .text("paste", "从剪贴板贴图")
+        .separator()
+        .text("restore", "恢复最近关闭的贴图")
+        .text("rescue", "找回所有贴图并解除穿透")
+        .separator()
+        .text("home", "打开 Az-Screen")
+        .text("quit", "退出")
+        .build()?;
+    TrayIconBuilder::with_id("azscreen")
+        .icon(app.default_window_icon().unwrap().clone())
+        .tooltip("Az-Screen · 截图与贴图")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| launch(app, event.id().0.clone()))
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                launch(tray.app_handle(), "capture".into())
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main(app)
+        }))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(Status::default())
+        .setup(|app| {
+            #[cfg(feature = "smoke")]
+            if smoke::on() {
+                return smoke::start(app.handle()).map_err(Into::into);
+            }
+            settings::init(app.handle());
+            tray(app.handle())?;
+            overlay(app.handle(), "shot", false)?;
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+                .title("Az-Screen")
+                .inner_size(910., 610.)
+                .min_inner_size(720., 520.)
+                .center()
+                .decorations(false)
+                .build()?;
+            Ok(())
+        })
+        .on_window_event(|w, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                if w.label() == "main" {
+                    let _ = w.hide();
+                } else {
+                    let _ = w.app_handle().emit_to(w.label(), "close-pin", ());
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            settings,
+            configure,
+            action,
+            scene,
+            frame,
+            shared_frame,
+            present,
+            dismiss,
+            failed,
+            manage_pin,
+            pins,
+            pin_option,
+            publish,
+            copy_color
+        ])
+        .run(tauri::generate_context!())
+        .expect("无法启动 Az-Screen")
+}

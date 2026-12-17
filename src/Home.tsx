@@ -1,0 +1,394 @@
+import { useEffect, useRef, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import {
+  PanelsTopLeft,
+  Pin,
+  Settings2,
+  X,
+  Scan,
+  Timer,
+  ClipboardPaste,
+  RotateCcw,
+  ChevronRight,
+  FolderOpen,
+  Minus,
+  Maximize2,
+  Sun,
+  Moon,
+  Monitor,
+  Keyboard,
+  LifeBuoy,
+  ArrowUpRight,
+  Images,
+  MousePointer2,
+  Power,
+  AlertCircle,
+  Check,
+} from 'lucide-react'
+import { command, describe, mac, useEvent, win } from './bridge'
+import { toolNames, defaultTools, type Tool, type Settings } from './model'
+import brand from './assets/az.svg'
+import art from './assets/viewfinder.svg'
+import './home.css'
+type PinList = { items: [number, number, number][]; closed: number }
+const pages = ['工作台', '贴图', '设置']
+const titles = ['截图', '剪贴板贴图', '恢复贴图']
+const hints = [
+  ['拖动', '框选区域，单击自动选中窗口'],
+  ['双击', '复制选区，双击文字可修改'],
+  [command + ' + T', '将当前选区贴到桌面'],
+  ['滚轮', '缩放贴图，按住 ' + command + ' 调透明度'],
+]
+function Keys({ value }: { value: string }) {
+  return (
+    <span className="keys">
+      {value
+        ? value.split('+').map((k) => <kbd key={k}>{k === 'Super' ? (mac ? '⌘' : 'Win') : k}</kbd>)
+        : '未设置'}
+    </span>
+  )
+}
+export function Home() {
+  const [page, go] = useState(0),
+    [prefs, set] = useState<Settings>(),
+    [pins, list] = useState<PinList>({ items: [], closed: 0 }),
+    [message, say] = useState(''),
+    [recording, listen] = useState(-1)
+  const timer = useRef<number>()
+  function tip(e: unknown) {
+    say(describe(e))
+    clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => say(''), 4200)
+  }
+  function refresh() {
+    void invoke<PinList>('pins').then(list).catch(tip)
+  }
+  useEvent('pins', refresh)
+  useEvent<string>('notice', tip)
+  useEffect(() => {
+    void invoke<Settings>('settings').then(set).catch(tip)
+    refresh()
+    window.addEventListener('focus', refresh)
+    return () => window.removeEventListener('focus', refresh)
+  }, [])
+  const action = (kind: string) => void invoke('action', { kind }).catch(tip)
+  function change(change: string, value = '', index = 0) {
+    void invoke<Settings>('configure', { change, value, index }).then(set).catch(tip)
+  }
+  useEffect(() => {
+    if (recording < 0) return
+    const key = (e: KeyboardEvent) => {
+      e.preventDefault()
+      if (e.key === 'Escape') {
+        listen(-1)
+        return
+      }
+      if (e.repeat || e.isComposing || /^(Control|Shift|Alt|Meta)/.test(e.code)) return
+      if (!/^(Key[A-Z]|Digit\d|F\d{1,2}|Space|PrintScreen|Arrow(Up|Down|Left|Right))$/.test(e.code)) {
+        tip('请使用字母、数字、方向键、空格或功能键')
+        return
+      }
+      const parts = [
+        e.ctrlKey && 'Ctrl',
+        e.altKey && 'Alt',
+        e.shiftKey && 'Shift',
+        e.metaKey && 'Super',
+      ].filter(Boolean)
+      if (!parts.length) {
+        tip('请同时按住一个修饰键')
+        return
+      }
+      change('key', [...parts, e.code.replace(/^(Key|Digit)/, '')].join('+'), recording)
+      listen(-1)
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [recording])
+  const count = pins.items.length
+  const tools = prefs?.tools?.length ? prefs.tools : defaultTools
+  function toggleTool(t: Tool) {
+    if (tools.includes(t)) {
+      if (tools.length === 1) return tip('请至少保留一个常用工具')
+      change('tools', JSON.stringify(tools.filter((n) => n !== t)))
+    } else {
+      if (tools.length === 6) return tip('最多显示 6 项，请先取消一项')
+      change('tools', JSON.stringify([...tools, t]))
+    }
+  }
+  return (
+    <div className="home" data-theme={prefs?.theme || 'system'}>
+      <header data-tauri-drag-region>
+        <img src={brand} />
+        <strong>Az-Screen</strong>
+        <div className="window-controls">
+          <button title="最小化" onClick={() => win.minimize()}>
+            <Minus />
+          </button>
+          <button title="最大化或还原" onClick={() => win.toggleMaximize()}>
+            <Maximize2 size={14} />
+          </button>
+          <button title="隐藏到托盘" onClick={() => win.hide()}>
+            <X />
+          </button>
+        </div>
+      </header>
+      <nav>
+        {[PanelsTopLeft, Pin, Settings2].map((Icon, i) => (
+          <button
+            key={i}
+            aria-current={page === i}
+            onClick={() => {
+              listen(-1)
+              go(i)
+            }}
+          >
+            <Icon size={21} />
+            {pages[i]}
+          </button>
+        ))}
+        <button title="退出 Az-Screen" className="power" onClick={() => action('quit')}>
+          <Power size={18} />
+        </button>
+      </nav>
+      <main key={page}>
+        {page === 0 && (
+          <>
+            <section className="hero">
+              <div>
+                <h1>截图与贴图</h1>
+                <p>截取屏幕，随手标注，贴在桌面上对照。</p>
+                <div className="primary-row">
+                  <button className="primary" onClick={() => action('capture')}>
+                    <Scan />
+                    开始截图
+                    <Keys value={prefs?.keys[0] || ''} />
+                  </button>
+                  <button className="delay" title="3 秒后截图" onClick={() => action('delay')}>
+                    <Timer />3 秒
+                  </button>
+                </div>
+              </div>
+              <img src={art} draggable={false} />
+            </section>
+            <section className="twins">
+              <button onClick={() => action('paste')}>
+                <i>
+                  <ClipboardPaste />
+                </i>
+                <span>
+                  剪贴板贴图
+                  <Keys value={prefs?.keys[1] || ''} />
+                </span>
+                <ChevronRight />
+              </button>
+              <button
+                onClick={() => action('restore')}
+                disabled={!pins.closed}
+                title={pins.closed ? '恢复上一张贴图' : '本次还没有关闭过贴图'}
+              >
+                <i>
+                  <RotateCcw />
+                </i>
+                <span>
+                  恢复贴图
+                  <Keys value={prefs?.keys[2] || ''} />
+                </span>
+                <ChevronRight />
+              </button>
+            </section>
+            <div className="sub">
+              <h2>常用操作</h2>
+              <button className="link" onClick={() => go(2)}>
+                快捷键设置
+                <ChevronRight />
+              </button>
+            </div>
+            <section className="guide">
+              {hints.map(([k, t]) => (
+                <div key={k}>
+                  <kbd>{k}</kbd>
+                  {t}
+                </div>
+              ))}
+            </section>
+          </>
+        )}
+        {page === 1 && (
+          <>
+            <div className="sub top">
+              <h1>桌面贴图</h1>
+              <button className="primary" onClick={() => action('paste')}>
+                <ClipboardPaste />
+                从剪贴板贴图
+              </button>
+            </div>
+            <div className="sub">
+              <span>已打开 {count} 张</span>
+              <button className="link" onClick={() => action('rescue')} disabled={!count}>
+                <LifeBuoy />
+                找回全部并解除穿透
+              </button>
+            </div>
+            <section className="panel">
+              {!count ? (
+                <div className="empty">
+                  <Images size={38} />
+                  <h2>还没有贴图</h2>
+                  <p>截图后按 {command} + T，或直接贴出剪贴板里的图片。</p>
+                </div>
+              ) : (
+                pins.items.map(([id, w, h], i) => (
+                  <div className="row" key={id}>
+                    <Pin />
+                    <b>贴图 {i + 1}</b>
+                    <span>
+                      {w} × {h} px
+                    </span>
+                    <button
+                      className="link push"
+                      onClick={() => invoke('manage_pin', { id, close: false })}
+                    >
+                      定位
+                      <ArrowUpRight />
+                    </button>
+                    <button
+                      className="lite"
+                      title="关闭这张贴图"
+                      onClick={() => invoke('manage_pin', { id, close: true })}
+                    >
+                      <X />
+                    </button>
+                  </div>
+                ))
+              )}
+            </section>
+            <div className="sub">
+              <span>退出应用后清空恢复记录</span>
+              <button className="link" disabled={!pins.closed} onClick={() => action('restore')}>
+                <RotateCcw />
+                恢复上一张
+              </button>
+            </div>
+          </>
+        )}
+
+        {page === 2 && prefs && (
+          <>
+            <h1>设置</h1>
+            <div className="sub">
+              <h2>
+                <Keyboard /> 全局快捷键
+              </h2>
+              <span>点击后按新组合键，Esc 取消</span>
+            </div>
+            <section className="panel">
+              {titles.map((t, i) => (
+                <div className="row" key={t}>
+                  <b>{t}</b>
+                  <button
+                    className="bind push"
+                    aria-pressed={recording === i}
+                    onBlur={() => listen(-1)}
+                    onClick={() => listen(i)}
+                  >
+                    {recording === i ? '按下新组合键…' : <Keys value={prefs.keys[i]} />}
+                  </button>
+                </div>
+              ))}
+            </section>
+            {prefs.notices.map((s) => (
+              <p className="warning" key={s}>
+                <AlertCircle />
+                {s}
+              </p>
+            ))}
+            <div className="sub">
+              <h2>截图与外观</h2>
+            </div>
+            <section className="panel">
+              <div className="row">
+                <MousePointer2 />
+                <b>自动吸附窗口</b>
+                <button
+                  role="switch"
+                  aria-label="自动吸附窗口"
+                  aria-checked={prefs.snap}
+                  className="switch push"
+                  onClick={() => change('snap', String(!prefs.snap))}
+                />
+              </div>
+              <div className="row">
+                <FolderOpen />
+                <b>快速保存</b>
+                <span title={prefs.folder} className="folder">
+                  {prefs.folder}
+                </span>
+                <button className="link push" onClick={() => change('directory')}>
+                  更改目录
+                </button>
+              </div>
+              <div className="row">
+                <Sun />
+                <b>外观</b>
+                <div className="segments push">
+                  {[Monitor, Sun, Moon].map((Icon, i) => (
+                    <button
+                      key={i}
+                      aria-pressed={['system', 'light', 'dark'][i] === prefs.theme}
+                      onClick={() => change('theme', ['system', 'light', 'dark'][i])}
+                    >
+                      <Icon />
+                      {['跟随系统', '浅色', '深色'][i]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+            <div className="sub">
+              <h2>常用标注工具</h2>
+              <button className="link" onClick={() => change('tools', JSON.stringify(defaultTools))}>
+                恢复默认
+              </button>
+            </div>
+            <section className="panel priority">
+              <p>按选择顺序排列，最多 6 项。其余工具可从工具栏的下拉菜单打开。</p>
+              <div>
+                {(Object.keys(toolNames) as Tool[])
+                  .filter((t) => t !== 'select')
+                  .map((t) => (
+                    <button key={t} aria-pressed={tools.includes(t)} onClick={() => toggleTool(t)}>
+                      {tools.includes(t) && <b>{tools.indexOf(t) + 1}</b>}
+                      {toolNames[t]}
+                    </button>
+                  ))}
+              </div>
+            </section>
+          </>
+        )}
+      </main>
+      <footer>
+        <span className="online" />
+        托盘运行中
+        <span className="split" />
+        <button onClick={() => go(1)}>{count} 张贴图</button>
+        {prefs?.notices.length ? (
+          <button className="warn-link" onClick={() => go(2)}>
+            <AlertCircle />
+            快捷键有冲突
+          </button>
+        ) : (
+          <span className="push">
+            <Check /> 快捷键已就绪
+          </span>
+        )}
+        <span className="split" />
+        v0.2.0
+      </footer>
+      {message && (
+        <div className="toast" role="status">
+          {message}
+        </div>
+      )}
+    </div>
+  )
+}

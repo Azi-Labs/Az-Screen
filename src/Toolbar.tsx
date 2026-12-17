@@ -1,0 +1,290 @@
+import { useLayoutEffect, useRef } from 'react'
+import {
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  Circle,
+  CircleDot,
+  Copy,
+  Download,
+  Droplets,
+  Focus,
+  Grid2X2,
+  GripVertical,
+  Highlighter,
+  Minus,
+  MousePointer2,
+  MousePointerClick,
+  PanelTopClose,
+  PenLine,
+  Pin,
+  Redo2,
+  RectangleHorizontal,
+  Square,
+  Trash2,
+  Type,
+  Undo2,
+  X,
+  ZoomIn,
+  PencilLine,
+  Ellipsis,
+} from 'lucide-react'
+import { command } from './bridge'
+import { clamp, contains, placement, type Tool } from './model'
+import { bindings, colors, Session } from './session'
+const tools = {
+  select: [MousePointer2, '选择 / 移动'],
+  rect: [RectangleHorizontal, '矩形'],
+  ellipse: [Circle, '椭圆'],
+  arrow: [ArrowUpRight, '箭头'],
+  pen: [PenLine, '画笔'],
+  highlighter: [Highlighter, '荧光笔'],
+  line: [Minus, '直线'],
+  text: [Type, '文字'],
+  number: [CircleDot, '序号'],
+  cover: [Square, '实色遮挡'],
+  mosaic: [Grid2X2, '马赛克'],
+  blur: [Droplets, '模糊'],
+} as const
+export function viewport(s: Session) {
+  if (s.pin) return { x: 0, y: 0, w: innerWidth, h: innerHeight }
+  const r = s.area
+  const nearest =
+    s.scene.displays.find((d) => contains(d, s.point)) ??
+    s.scene.displays.find((d) => contains(d, r)) ??
+    s.space
+  return s.viewRect(nearest)
+}
+function ToolButton({ s, tool }: { s: Session; tool: Tool }) {
+  const [Icon, name] = tools[tool]
+  const key = Object.keys(bindings)
+    .find((k) => bindings[k] === tool)!
+    .toUpperCase()
+  return (
+    <button
+      aria-label={name}
+      title={name + '  ' + key}
+      aria-pressed={s.activeTool === tool}
+      onClick={() => s.choose(s.tool === tool && s.selected === undefined ? 'select' : tool)}
+    >
+      <Icon />
+    </button>
+  )
+}
+export function Toolbar({ s }: { s: Session }) {
+  const root = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ x: number; y: number }>()
+  const kind = s.activeTool,
+    style = s.style,
+    v = viewport(s)
+  const favorites: Tool[] = ['select', ...s.favorites]
+  const extra = (Object.keys(tools) as Tool[]).filter((t) => !favorites.includes(t))
+  useLayoutEffect(() => {
+    const el = root.current!
+    const r = s.viewRect(s.area),
+      width = el.offsetWidth,
+      height = el.offsetHeight
+    const { left, top } = placement({ ...r, x: r.x - v.x, y: r.y - v.y }, width, height, v.w, v.h)
+    const p = s.dock ?? { x: v.x + left, y: v.y + top }
+    el.style.left = clamp(p.x, v.x + 3, Math.max(v.x + 3, v.x + v.w - width - 3)) + 'px'
+    el.style.top = clamp(p.y, v.y + 3, Math.max(v.y + 3, v.y + v.h - height - 3)) + 'px'
+  })
+  return (
+    <div
+      ref={root}
+      className="toolbar"
+      style={{ maxWidth: v.w - 8, maxHeight: v.h - 8 }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <div className="tools">
+        <button
+          className="handle"
+          title="移动工具栏"
+          onPointerDown={(e) => {
+            const r = root.current!.getBoundingClientRect()
+            drag.current = { x: e.clientX - r.x, y: e.clientY - r.y }
+            e.currentTarget.setPointerCapture(e.pointerId)
+          }}
+          onPointerMove={(e) => {
+            if (drag.current) {
+              s.dock = { x: e.clientX - drag.current.x, y: e.clientY - drag.current.y }
+              s.frame()
+            }
+          }}
+          onPointerUp={() => (drag.current = undefined)}
+        >
+          <GripVertical />
+        </button>
+        {favorites.map((t) => (
+          <ToolButton key={t} s={s} tool={t} />
+        ))}
+        <button
+          title="更多标注工具"
+          aria-label="更多标注工具"
+          aria-pressed={s.panel || extra.includes(kind)}
+          onClick={() => {
+            s.panel = !s.panel
+            s.render()
+          }}
+        >
+          <ChevronDown />
+        </button>
+        <em />
+        <button
+          title={'撤销  ' + command + '+Z'}
+          disabled={!s.history.before.length}
+          onClick={() => s.undo()}
+        >
+          <Undo2 />
+        </button>
+        <button
+          title={'重做  ' + command + '+Shift+Z'}
+          disabled={!s.history.after.length}
+          onClick={() => s.undo(true)}
+        >
+          <Redo2 />
+        </button>
+        <em />
+        {!s.pin && (
+          <button title={'贴到桌面  ' + command + '+T'} onClick={() => s.publish('pin')}>
+            <Pin />
+          </button>
+        )}
+        <button
+          title={'另存为  ' + command + '+S · Shift 快速保存'}
+          onClick={(e) => s.publish(e.shiftKey ? 'quick' : 'save')}
+        >
+          <Download />
+        </button>
+        {s.pin ? (
+          <button title="完成标注  Esc" onClick={() => s.toggleEdit()}>
+            <Check />
+          </button>
+        ) : (
+          <button title="取消  Esc" onClick={() => s.close()}>
+            <X />
+          </button>
+        )}
+        <button className="done" title="复制  Enter" onClick={() => s.publish('copy')}>
+          <Copy />
+        </button>
+      </div>
+      {s.panel && (
+        <div className="tools more">
+          {extra.map((t) => (
+            <ToolButton key={t} s={s} tool={t} />
+          ))}
+          <span>按住 Shift 约束方向</span>
+        </div>
+      )}
+      {kind !== 'select' && (
+        <div className="tools styles">
+          <span>{tools[kind][1]}</span>
+          {[2, 4, 7, 12].map((size) => (
+            <button
+              key={size}
+              aria-pressed={style.size === size}
+              onClick={() => s.change({ size })}
+              title={'粗细 ' + size}
+            >
+              <i style={{ width: size + 1, height: size + 1 }} />
+            </button>
+          ))}
+          <span>{style.size}</span>
+          {kind !== 'mosaic' && kind !== 'blur' && (
+            <>
+              <em />
+              {colors.map((color) => (
+                <button key={color} title={color} onClick={() => s.change({ color })}>
+                  <i className="swatch" data-on={style.color === color} style={{ background: color }} />
+                </button>
+              ))}
+            </>
+          )}
+          {s.current && (
+            <button className="del" title="删除标注  Delete" onClick={() => s.remove()}>
+              <Trash2 />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+export function PinControls({ s }: { s: Session }) {
+  const menu = s.menu
+  if (menu)
+    return (
+      <div
+        className="pin-menu"
+        style={{
+          top: clamp(menu.y, 2, Math.max(2, innerHeight - 229)),
+          left: clamp(menu.x, 2, Math.max(2, innerWidth - 178)),
+        }}
+      >
+        <button onClick={() => s.toggleEdit()}>
+          <PencilLine />
+          {s.edit ? '完成标注' : '编辑标注'}
+          <small>E</small>
+        </button>
+        <button onClick={() => s.publish('copy')}>
+          <Copy />
+          复制<small>{command}+C</small>
+        </button>
+        <button onClick={() => s.publish('save')}>
+          <Download />
+          另存为<small>{command}+S</small>
+        </button>
+        <button
+          onClick={() => {
+            s.menu = undefined
+            s.scale(1)
+          }}
+        >
+          <Focus />
+          原始大小<small>0</small>
+        </button>
+        <button onClick={() => s.toggleCompact()}>
+          <PanelTopClose />
+          {s.compact ? '还原贴图' : '缩略显示'}
+          <small>R</small>
+        </button>
+        <button title="从托盘找回贴图并解除穿透" onClick={() => s.through()}>
+          <MousePointerClick />
+          鼠标穿透
+        </button>
+        <button onClick={() => s.close()}>
+          <X />
+          关闭<small>Esc</small>
+        </button>
+      </div>
+    )
+  return !s.edit && !s.pass ? (
+    <div className="pin-actions">
+      {s.compact ? (
+        <button title="还原大小" onClick={() => s.toggleCompact()}>
+          <ZoomIn />
+        </button>
+      ) : (
+        <button title="编辑标注  E" onClick={() => s.toggleEdit()}>
+          <PencilLine />
+        </button>
+      )}
+      <button title="复制原图及标注" onClick={() => s.publish('copy')}>
+        <Copy />
+      </button>
+      <button
+        title="更多操作"
+        onClick={() => {
+          s.menu = { x: innerWidth - 176, y: 5 }
+          s.render()
+        }}
+      >
+        <Ellipsis />
+      </button>
+      <button title="关闭贴图" onClick={() => s.close()}>
+        <X />
+      </button>
+    </div>
+  ) : null
+}

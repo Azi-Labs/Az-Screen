@@ -1,0 +1,29 @@
+name: Desktop build check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib
+      - if: runner.os == 'macOS'
+        run: npm run tauri build -- --bundles app
+      - if: runner.os == 'Windows'
+        run: npm run tauri build -- --bundles nsis
