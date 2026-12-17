@@ -6,6 +6,9 @@ import {
   Download,
   Film,
   GripVertical,
+  Keyboard,
+  PenLine,
+  Webcam,
   Mic,
   MicOff,
   MousePointer2,
@@ -24,12 +27,23 @@ import { clamp, type Rect } from './model'
 import { command, describe, mac, useEvent, win } from './bridge'
 import type { Session } from './session'
 import './record.css'
+import { CameraImage, CameraPanel, useCameras } from './Camera'
+import { InkControls } from './Ink'
+import { Captions, HintPanel } from './Hints'
+import {
+  firstBrush,
+  hintDefaults,
+  type Brush,
+  type InkAction,
+  type HintStyle,
+} from './presentation'
 
 type Options = {
   fps: number
   delay: number
   quick: boolean
   cursor: boolean
+  keys?: boolean
   audio: [boolean, boolean]
 }
 type Info = {
@@ -44,6 +58,8 @@ type Info = {
     | 'exporting'
     | 'failed'
   options: Options
+  hints_enabled?: boolean
+  hint?: string
   ms: number
   remaining: number
   width: number
@@ -59,6 +75,7 @@ type Edit = {
   end: number
   speed: number
   volume: [number, number]
+  hints?: HintStyle
 }
 type Ask = 'discard' | 'retake' | 'quit'
 const initial: Options = { fps: 24, delay: 0, quick: false, cursor: true, audio: [false, false] }
@@ -69,6 +86,7 @@ const defaults = (info: Info): Edit => ({
   end: info.ms,
   speed: 1,
   volume: [100, 100],
+  ...(info.options.keys ? { hints: hintDefaults } : {}),
 })
 function time(ms: number, precise = false) {
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -92,7 +110,7 @@ function plan(s: Session) {
   )
   if (!d || area.w < 32 || area.h < 32) return undefined
   const scale = s.k
-  const w = Math.min(d.w, Math.ceil(478 / scale)),
+  const w = Math.min(d.w, Math.ceil(556 / scale)),
     h = Math.min(d.h, Math.ceil(56 / scale)),
     gap = Math.ceil(9 / scale)
   const bottom = y + area.h + gap,
@@ -143,6 +161,8 @@ function Choice({
 
 function Setup({
   s,
+  camera,
+  toggleKeys,
   options: o,
   set,
   begin,
@@ -151,6 +171,8 @@ function Setup({
   busy,
 }: {
   s: Session
+  camera: ReturnType<typeof useCameras>
+  toggleKeys: () => void
   options: Options
   set: (o: Options) => void
   begin: () => void
@@ -162,14 +184,17 @@ function Setup({
   if (!p) return null
   const a = s.viewRect(p.area),
     d = s.viewRect(p.display)
-  const width = Math.min(598, d.w - 16),
-    height = width < 560 ? 129 : 78
+  const width = Math.min(661, d.w - 16),
+    height = width < 624 ? 129 : 78
   const top =
     a.y + a.h + 8 + height <= d.y + d.h
       ? a.y + a.h + 8
       : a.y - 10 - height >= d.y
         ? a.y - 10 - height
         : d.y + d.h - height - 8
+  const left = clamp(a.x + (a.w - width) / 2, d.x + 8, d.x + d.w - width - 8)
+  const above = top - d.y >= d.y + d.h - top - height
+  const free = above ? top - d.y - 14 : d.y + d.h - top - height - 14
   const audio = (n: 0 | 1) => {
     const audio: [boolean, boolean] = [...o.audio]
     audio[n] = !audio[n]
@@ -178,10 +203,28 @@ function Setup({
   return (
     <>
       <div className="rec-bound" style={place(a)} />
-      <div
-        className="rec-setup"
-        style={{ width, left: clamp(a.x + (a.w - width) / 2, d.x + 8, d.x + d.w - width - 8), top }}
-      >
+      {camera.lenses.map((lens, index) => (
+        <CameraImage
+          key={lens.device}
+          id={s.scene.id}
+          index={index}
+          area={a}
+          lens={lens}
+          edit={camera}
+          lost={camera.lost}
+        />
+      ))}
+      {camera.panel && (
+        <CameraPanel
+          camera={camera}
+          style={{
+            left: clamp(left + width / 2 - 148, d.x + 8, d.x + d.w - 304),
+            maxHeight: Math.max(92, free),
+            ...(above ? { bottom: innerHeight - top + 8 } : { top: top + height + 8 }),
+          }}
+        />
+      )}
+      <div className="rec-setup" style={{ width, left, top }}>
         <div className="rec-meta">
           <Video size={15} />
           <b>录制屏幕</b>
@@ -190,11 +233,13 @@ function Setup({
           </span>
           <span role="status" data-error={!!error}>
             {error ||
-              (s.history.items.length
-                ? '保留原标注，录制实时画面'
-                : o.quick
-                  ? '停止后直接保存 MP4'
-                  : '停止后可回放和裁剪')}
+              (o.keys
+                ? '将显示快捷键和功能键，跳过普通文字'
+                : s.history.items.length
+                  ? '保留原标注，录制实时画面'
+                  : o.quick
+                    ? '停止后直接保存 MP4'
+                    : '停止后可回放和裁剪')}
           </span>
         </div>
         <div className="rec-tools">
@@ -233,6 +278,22 @@ function Setup({
           >
             <MousePointer2 />
           </button>
+          <button
+            title="显示按键 · 组合键与功能键"
+            aria-pressed={!!o.keys}
+            disabled={busy}
+            onClick={toggleKeys}
+          >
+            <Keyboard />
+          </button>
+          <button
+            title="摄像头叠加"
+            aria-pressed={camera.lenses.length > 0}
+            aria-expanded={camera.panel}
+            onClick={() => camera.show(!camera.panel)}
+          >
+            <Webcam />
+          </button>
           <i />
           <button title="返回选区  Esc" disabled={busy} onClick={back}>
             <X />
@@ -260,6 +321,7 @@ function Player({
 }) {
   const player = useRef<HTMLVideoElement>(null),
     audio = useRef<(HTMLAudioElement | null)[]>([])
+  const [ratio, aspect] = useState(info.width / Math.max(1, info.height) || 16 / 9)
   const [pos, position] = useState(0),
     [playing, toggle] = useState(false),
     [broken, warn] = useState(false)
@@ -353,6 +415,8 @@ function Player({
           muted
           src={source(info.token, 'preview.mp4')}
           onLoadedMetadata={() => {
+            const v = player.current
+            if (v?.videoHeight) aspect(v.videoWidth / v.videoHeight)
             warn(false)
             sync(true)
           }}
@@ -373,6 +437,7 @@ function Player({
           onError={() => warn(true)}
           onClick={play}
         />
+        {edit.hints && <Captions style={edit.hints} token={info.token} at={pos} ratio={ratio} />}
         {info.options.audio.map(
           (active, i) =>
             active && (
@@ -485,6 +550,7 @@ function Review({
           {info.options.fps} FPS
         </small>
         <span />
+        {edit.hints && <HintPanel style={edit.hints} change={(hints) => change({ hints })} />}
         {!recovered && (
           <button disabled={blocked} onClick={retake}>
             <RotateCcw size={15} />
@@ -619,6 +685,45 @@ export function Recorder({
   const [error, fail] = useState(''),
     [saved, success] = useState('')
   const [ask, question] = useState<Ask>()
+  const camera = useCameras(s?.scene.id, fail)
+  const [brush, paint] = useState<Brush | null>(null)
+  const lastBrush = useRef(firstBrush)
+  // At retake the webview can still have the small floating dock's dimensions.
+  const selection = useRef<ReturnType<typeof plan>>()
+  const brushPending = useRef(false)
+  async function toggleKeys() {
+    if (options.keys) {
+      choose({ ...options, keys: false })
+      return
+    }
+    wait(true)
+    fail('')
+    try {
+      if (!(await invoke<boolean>('recording_key_access')))
+        throw Error('请在系统设置中允许输入监控，再次点击启用')
+      choose((o) => ({ ...o, keys: true }))
+    } catch (e) {
+      fail(describe(e))
+    } finally {
+      wait(false)
+    }
+  }
+  async function setBrush(next: Brush | null, action: InkAction = 'set') {
+    if (!info || !live || brushPending.current) return
+    brushPending.current = true
+    try {
+      await invoke('recording_brush', { token: info.token, brush: next, action })
+      if (next) lastBrush.current = next
+      paint(next)
+    } catch (e) {
+      fail(describe(e))
+    } finally {
+      brushPending.current = false
+    }
+  }
+  useEvent<number>('ink-leave', (token) => {
+    if (token === info?.token) paint(null)
+  })
   const sequence = useRef(0),
     quick = useRef(false)
   const phase = info?.phase
@@ -657,17 +762,22 @@ export function Recorder({
       clearTimeout(timeout)
     }
   }, [phase, info?.token, busy, saving, sequence.current])
-  async function begin() {
-    if (!s || busy) return
-    const p = plan(s)
+  async function begin(retake = false) {
+    if (!s || busy || camera.busy) return
+    paint(null)
+    camera.show(false)
+    const p = retake ? selection.current : plan(s)
     if (!p) return
+    selection.current = p
     quick.current = false
     wait(true)
     fail('')
     success('')
     setEdit(undefined)
     try {
+      if (retake) await camera.reopen()
       const v = await invoke<Info>('recording_begin', {
+        lenses: camera.lenses,
         id: s.scene.id,
         options,
         area: p.area,
@@ -710,7 +820,7 @@ export function Recorder({
       setEdit(undefined)
       success('')
       if (retake) {
-        await begin()
+        await begin(true)
         return
       }
       onClose()
@@ -792,9 +902,14 @@ export function Recorder({
         mod = e.ctrlKey || e.metaKey
       if (k === 'escape') {
         if (ask) question(undefined)
+        else if (live && brush) void setBrush(null)
+        else if (!info && camera.panel) camera.show(false)
         else if (saving) void control('cancel')
         else confirm('discard')
       } else if (ask || saving || e.target instanceof HTMLSelectElement) return
+      else if (live && brush && mod && (k === 'z' || k === 'y'))
+        void setBrush(brush, k === 'y' || e.shiftKey ? 'redo' : 'undo')
+      else if (live && !mod && k === 'p') void setBrush(brush ? null : lastBrush.current)
       else if (reviewing && mod && (k === 's' || k === 'c'))
         void save(k === 'c' ? 'copy' : e.shiftKey ? 'quick' : 'save')
       else if (!info && (k === 'enter' || k === 'g')) void begin()
@@ -814,8 +929,10 @@ export function Recorder({
         s={s}
         options={options}
         set={choose}
-        begin={begin}
-        busy={busy}
+        camera={camera}
+        toggleKeys={toggleKeys}
+        begin={() => void begin()}
+        busy={busy || camera.busy}
         error={error}
         back={onClose}
       />
@@ -878,20 +995,55 @@ export function Recorder({
             >
               <GripVertical />
             </button>
-            <i />
-            <strong>
-              {incoming
-                ? phase === 'countdown'
-                  ? info.remaining + ' 秒后开始'
-                  : '正在准备…'
-                : phase === 'stopping'
-                  ? '整理录制…'
-                  : time(info.ms)}
-            </strong>
-            {!incoming && live && (
-              <small>{phase === 'paused' ? '已暂停' : info.options.fps + ' FPS'}</small>
+            {brush && live ? (
+              <InkControls brush={brush} send={setBrush} />
+            ) : (
+              <>
+                <i />
+                <strong>
+                  {incoming
+                    ? phase === 'countdown'
+                      ? info.remaining + ' 秒后开始'
+                      : '正在准备…'
+                    : phase === 'stopping'
+                      ? '整理录制…'
+                      : time(info.ms)}
+                </strong>
+                {!incoming && live && (
+                  <small className="rec-current-key">
+                    {phase === 'paused' ? '已暂停' : info.hint || info.options.fps + ' FPS'}
+                  </small>
+                )}
+                <span />
+                {live && (
+                  <>
+                    {camera.lenses.length > 0 && (
+                      <span className="rec-camera-count" title="正在叠加摄像头">
+                        <Webcam size={15} />
+                        {camera.lenses.length}
+                      </span>
+                    )}
+                    {info.options.keys && (
+                      <button
+                        title="按键显示"
+                        aria-pressed={!!info.hints_enabled}
+                        disabled={busy}
+                        onClick={() => control('toggle-keys')}
+                      >
+                        <Keyboard />
+                      </button>
+                    )}
+                    <button
+                      title="实时标注  P"
+                      disabled={busy}
+                      onClick={() => setBrush(lastBrush.current)}
+                    >
+                      <PenLine />
+                    </button>
+                  </>
+                )}
+              </>
             )}
-            <span />
             {live && (
               <>
                 <button
@@ -908,14 +1060,16 @@ export function Recorder({
                   onClick={() => control('stop')}
                 >
                   <Square size={13} fill="currentColor" />
-                  停止
+                  {!brush && '停止'}
                 </button>
-                <button title="重新录制" disabled={busy} onClick={() => confirm('retake')}>
-                  <RotateCcw />
-                </button>
+                {!brush && (
+                  <button title="重新录制" disabled={busy} onClick={() => confirm('retake')}>
+                    <RotateCcw />
+                  </button>
+                )}
               </>
             )}
-            {phase !== 'stopping' && (
+            {!brush && phase !== 'stopping' && (
               <button title={incoming ? '取消录制' : '放弃录制'} onClick={() => confirm('discard')}>
                 <X />
               </button>

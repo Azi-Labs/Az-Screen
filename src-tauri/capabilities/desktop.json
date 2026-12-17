@@ -1,7 +1,7 @@
 {
   "identifier": "desktop",
   "description": "Az-Screen local application windows",
-  "windows": ["main", "shot", "pin-*"],
+  "windows": ["main", "shot", "pin-*", "ink-*"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

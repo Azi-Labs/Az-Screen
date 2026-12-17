@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>NSScreenCaptureUsageDescription</key><string>Az-Screen 在你触发截图时获取屏幕画面，用于框选、标注、贴图和录屏。</string>
+<key>NSCameraUsageDescription</key><string>开启摄像头叠加后，预览并在录屏中显示所选摄像头画面。</string>
+<key>NSCameraUseContinuityCameraDeviceType</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>开启麦克风录音后，为录屏保存讲解声音。</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

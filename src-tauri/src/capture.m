@@ -280,6 +280,17 @@ static void stop_scroll(AZScroll *obj) {
     obj.stream = nil;
     [stream stopCaptureWithCompletionHandler:^(NSError *error){}];
 }
+// SCStream normally omits all Az-Screen windows. During a recording,
+// include exactly the transparent drawing and camera surface.
+#include <stdatomic.h>
+static _Atomic(CGWindowID) stageWindow = 0;
+void az_stage_window(void *handle){
+    main_sync(^{
+        NSWindow *stage=(__bridge NSWindow *)handle;
+        stage.level=NSStatusWindowLevel;
+        atomic_store(&stageWindow,stage ? (CGWindowID)stage.windowNumber : 0);
+    });
+}
 void *az_stream_start(Bounds area, uint32_t fps, bool cursor, bool systemAudio) {
     @autoreleasepool {
         AZScroll *obj = [AZScroll new];
@@ -303,8 +314,10 @@ void *az_stream_start(Bounds area, uint32_t fps, bool cursor, bool systemAudio) 
         for (SCDisplay *display in content.displays) {
             if (!CGRectContainsRect(display.frame,region)) continue;
             NSMutableArray *own = [NSMutableArray array];
+            CGWindowID stage=fps ? atomic_load(&stageWindow) : 0;
             for (SCWindow *window in content.windows)
-                if (window.owningApplication.processID==getpid()) [own addObject:window];
+                if (window.owningApplication.processID==getpid() && window.windowID!=stage)
+                    [own addObject:window];
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:own];
             SCStreamConfiguration *cfg = [SCStreamConfiguration new];
             cfg.sourceRect = CGRectOffset(region,-display.frame.origin.x,-display.frame.origin.y);
@@ -394,18 +407,19 @@ void az_scroll_stop(void *handle) {
     @autoreleasepool { AZScroll *obj=CFBridgingRelease(handle);stop_scroll(obj); }
 }
 
-bool az_microphone_access(void) {
+static bool media_access(AVMediaType type) {
     @autoreleasepool {
-        AVAuthorizationStatus status=[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        AVAuthorizationStatus status=[AVCaptureDevice authorizationStatusForMediaType:type];
         if(status!=AVAuthorizationStatusNotDetermined)return status==AVAuthorizationStatusAuthorized;
         dispatch_semaphore_t ready=dispatch_semaphore_create(0);
         __block BOOL ok=NO;
-        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted){
+        [AVCaptureDevice requestAccessForMediaType:type completionHandler:^(BOOL granted){
             ok=granted;dispatch_semaphore_signal(ready);
         }];
         return !dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC)) && ok;
     }
 }
+bool az_microphone_access(void) {return media_access(AVMediaTypeAudio);}
 size_t az_stream_audio(void *handle,int16_t *out,size_t capacity){
     @autoreleasepool{
         AZScroll *obj=(__bridge AZScroll *)handle;
@@ -462,4 +476,94 @@ void az_record_outline(Bounds r,bool active){
         outline.contentView=[[AZRecordOutline alloc] initWithFrame:NSMakeRect(0,0,rect.size.width,rect.size.height)];
         [outline orderFrontRegardless];
     });
+}
+
+#import <CoreImage/CoreImage.h>
+
+// Explicit video-only AVFoundation sessions. Microphone permission and
+// audio capture are independent of the camera selection.
+bool az_camera_devices(void *ctx, void (*emit)(void *, const char *, const char *)){
+    @autoreleasepool {
+        if (!media_access(AVMediaTypeVideo)) return false;
+        AVCaptureDeviceDiscoverySession *list=[AVCaptureDeviceDiscoverySession
+            discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera,
+                AVCaptureDeviceTypeExternal, AVCaptureDeviceTypeContinuityCamera]
+            mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified];
+        for (AVCaptureDevice *dev in list.devices)
+            emit(ctx,dev.localizedName.UTF8String,dev.uniqueID.UTF8String);
+        return true;
+    }
+}
+@interface AZCamera : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property(nonatomic,strong) AVCaptureSession *session;
+@property(nonatomic,strong) CIContext *context;
+@property(nonatomic,strong) dispatch_semaphore_t first;
+@property(nonatomic,strong) NSMutableData *pixels;
+@property(nonatomic) NSTimeInterval timestamp;
+@end
+@implementation AZCamera
+- (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sample
+       fromConnection:(AVCaptureConnection *)connection {
+    @autoreleasepool {
+        CVPixelBufferRef image=CMSampleBufferGetImageBuffer(sample);
+        if (!image) return;
+        CIImage *frame=[CIImage imageWithCVPixelBuffer:image];
+        CGFloat w=frame.extent.size.width, h=frame.extent.size.height;
+        if (w<1 || h<1) return;
+        CGFloat k=MAX(640.0/w,360.0/h);
+        frame=[frame imageByApplyingTransform:CGAffineTransformMakeScale(k,k)];
+        CGRect crop=CGRectMake((w*k-640)/2,(h*k-360)/2,640,360);
+        CGColorSpaceRef space=CGColorSpaceCreateDeviceRGB();
+        @synchronized(self) {
+            [self.context render:frame toBitmap:self.pixels.mutableBytes rowBytes:640*4
+                     bounds:crop format:kCIFormatRGBA8 colorSpace:space];
+            if (!self.timestamp) dispatch_semaphore_signal(self.first);
+            self.timestamp=NSProcessInfo.processInfo.systemUptime;
+        }
+        CGColorSpaceRelease(space);
+    }
+}
+@end
+void *az_camera_open(const char *uid) {
+    @autoreleasepool {
+        AVCaptureDevice *dev=[AVCaptureDevice deviceWithUniqueID:[NSString stringWithUTF8String:uid]];
+        if (!dev || ![dev hasMediaType:AVMediaTypeVideo]) return NULL;
+        AVCaptureDeviceInput *input=[AVCaptureDeviceInput deviceInputWithDevice:dev error:nil];
+        AZCamera *obj=[AZCamera new];
+        obj.session=[AVCaptureSession new];
+        obj.pixels=[NSMutableData dataWithLength:640*360*4];
+        obj.first=dispatch_semaphore_create(0);
+        obj.context=[CIContext contextWithOptions:nil];
+        if (!input || ![obj.session canAddInput:input]) return NULL;
+        [obj.session addInput:input];
+        if ([obj.session canSetSessionPreset:AVCaptureSessionPreset1280x720])
+            obj.session.sessionPreset=AVCaptureSessionPreset1280x720;
+        AVCaptureVideoDataOutput *out=[AVCaptureVideoDataOutput new];
+        out.alwaysDiscardsLateVideoFrames=YES;
+        [out setSampleBufferDelegate:obj queue:dispatch_queue_create("com.azi36.azscreen.camera", DISPATCH_QUEUE_SERIAL)];
+        if (![obj.session canAddOutput:out]) return NULL;
+        [obj.session addOutput:out];
+        [obj.session startRunning];
+        if (dispatch_semaphore_wait(obj.first,dispatch_time(DISPATCH_TIME_NOW,7*NSEC_PER_SEC))) {
+            [obj.session stopRunning];
+            return NULL;
+        }
+        return (__bridge_retained void *)obj;
+    }
+}
+bool az_camera_read(void *handle,uint8_t *buf){
+    @autoreleasepool {
+        AZCamera *obj=(__bridge AZCamera *)handle;
+        @synchronized(obj){
+            if (NSProcessInfo.processInfo.systemUptime-obj.timestamp>3) return false;
+            memcpy(buf,obj.pixels.bytes,640*360*4);
+            return true;
+        }
+    }
+}
+void az_camera_close(void *handle) {
+    @autoreleasepool {
+        AZCamera *obj=CFBridgingRelease(handle);
+        [obj.session stopRunning];
+    }
 }

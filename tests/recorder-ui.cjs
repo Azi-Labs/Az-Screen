@@ -5,7 +5,61 @@ function install() {
     serial = 70
   window.recCalls = []
   window.recMock = async (key, p) => {
+    if (key === 'recording_lens') {
+      if (window.dropCamera) throw '摄像头已断开'
+      const c = document.createElement('canvas')
+      c.width = 640
+      c.height = 360
+      const ctx = c.getContext('2d')
+      const col = ctx.createLinearGradient(0, 0, 640, 360)
+      col.addColorStop(0, p.index ? '#67d9d0' : '#7993ff')
+      col.addColorStop(1, p.index ? '#174969' : '#172550')
+      ctx.fillStyle = col
+      ctx.fillRect(0, 0, 640, 360)
+      ctx.beginPath()
+      ctx.arc(320, 125, 69, 0, Math.PI * 2)
+      ctx.fillStyle = '#f1f6ff'
+      ctx.fill()
+      ctx.beginPath()
+      ctx.roundRect(172, 224, 296, 192, 96)
+      ctx.fill()
+      ctx.fillStyle = '#fed281'
+      ctx.fillRect(18, 18, 31, 32)
+      return ctx.getImageData(0, 0, c.width, c.height).data.buffer
+    }
     if (p.kind !== 'status') window.recCalls.push({ key, ...p })
+    if (key === 'recording_stage') {
+      if (p.kind === 'load')
+        return {
+          lenses: window.__stageLenses ?? [
+            {
+              device: 0,
+              x: 0.97,
+              y: 0.95,
+              size: 24,
+              border: 3,
+              round: true,
+              color: '#ffffff',
+              mirror: true,
+              turn: 0,
+            },
+          ],
+          brush: null,
+        }
+      return null
+    }
+    if (key === 'recording_key_access') return !window.keyDenied
+    if (key === 'recording_devices') return ['内置摄像头', '演示相机']
+    if (key === 'recording_camera') {
+      if (window.busyCamera && p.device !== null) throw '摄像头占用中'
+      return null
+    }
+    if (key === 'recording_hints')
+      return [
+        { at: 0, label: 'Ctrl + Shift + S', shortcut: true },
+        { at: 1600, label: 'Tab', shortcut: false },
+      ]
+    if (key === 'recording_brush') return null
     if (key === 'recording_recover') {
       if (!window.recover) return null
       if (p.kind === 'discard') {
@@ -22,6 +76,7 @@ function install() {
         remaining: p.options.delay,
         token: ++serial,
         options: p.options,
+        hints_enabled: !!p.options.keys,
         width: p.area.w,
         height: p.area.h,
         ms: 0,
@@ -38,6 +93,7 @@ function install() {
         window.ready = false
       }
       if (p.kind === 'pause') current.phase = 'paused'
+      if (p.kind === 'toggle-keys') current.hints_enabled = !current.hints_enabled
       if (p.kind === 'resume') current.phase = 'recording'
       if (p.kind === 'stop') {
         current.phase = 'review'
@@ -91,7 +147,7 @@ async function test({ page, scene, shot, drag, event, button, output }) {
       '-i',
       output + '/record-setup.png',
       '-vf',
-      'crop=796:526:148:96,drawbox=x=48:y=206:w=650:h=57:t=3:color=red',
+      'crop=796:526:148:96',
       '-t',
       '3',
       '-c:v',
@@ -192,6 +248,211 @@ async function test({ page, scene, shot, drag, event, button, output }) {
   await event(p, 'dismiss')
   await p.close()
 
+  const demo = await make(53)
+  await demo.keyboard.press('g')
+  const key = demo.getByTitle('显示按键', { exact: false })
+  await demo.evaluate(() => (window.keyDenied = true))
+  await key.click()
+  await demo.getByText(/允许输入监控/).waitFor()
+  assert.equal(await key.getAttribute('aria-pressed'), 'false')
+  await demo.evaluate(() => (window.keyDenied = false))
+  await key.click()
+  await demo.getByTitle('摄像头叠加', { exact: true }).click()
+  await demo.evaluate(() => (window.busyCamera = true))
+  await button(demo, '启用摄像头')
+  await demo.getByText('摄像头占用中').waitFor()
+  await demo.evaluate(() => (window.busyCamera = false))
+  await button(demo, '启用摄像头')
+  const camera = demo.locator('.rec-lens').first()
+  await camera.waitFor()
+  await demo.waitForFunction(
+    () =>
+      document.querySelector('.rec-lens canvas').getContext('2d').getImageData(310, 120, 1, 1)
+        .data[0] > 200,
+  )
+  const first = await camera.boundingBox()
+  const a = first.x + first.width / 2,
+    b = first.y + first.height / 2
+  await drag(demo, a, b, a - 12, b - 243)
+  assert.ok((await camera.boundingBox()).y < first.y - 200)
+  await button(demo, '添加镜头')
+  await demo.locator('.rec-lens').nth(1).waitFor()
+  await button(demo, '矩形')
+  await demo.getByTitle('顺时针旋转 90 度').click()
+  await demo.getByTitle('镜像', { exact: true }).click()
+  const second = await demo.locator('.rec-lens').nth(1).boundingBox()
+  assert.ok(second.height > second.width)
+  await shot(demo, 'camera-setup')
+  await demo.keyboard.press('Escape')
+  await demo.locator('.rec-camera-panel').waitFor({ state: 'detached' })
+  await button(demo, '录制')
+  await demo.getByTitle('实时标注  P').waitFor()
+  const take = await demo.evaluate(() => window.recCalls.find((c) => c.key === 'recording_begin'))
+  assert.equal(take.lenses.length, 2)
+  assert.equal(take.lenses[1].turn, 1)
+  assert.equal(take.lenses[1].mirror, false)
+  assert.equal(take.options.keys, true)
+  await demo.setViewportSize({ width: 556, height: 56 })
+  await shot(demo, 'demo-live')
+  await demo.getByTitle('重新录制', { exact: true }).click()
+  await button(demo, '重新录制')
+  await demo.waitForFunction(
+    () => window.recCalls.filter((c) => c.key === 'recording_begin').length === 2,
+  )
+  const retake = await demo.evaluate(() =>
+    window.recCalls.filter((c) => c.key === 'recording_begin').at(-1),
+  )
+  assert.deepEqual(retake, take)
+  const reopened = await demo.evaluate(() =>
+    window.recCalls
+      .filter((c) => c.key === 'recording_camera' && c.device !== null)
+      .slice(-2)
+      .map((c) => c.device),
+  )
+  assert.deepEqual(reopened, [0, 1])
+  await demo.getByTitle('按键显示', { exact: true }).click()
+  await demo.waitForSelector('[title="按键显示"][aria-pressed=false]')
+  await demo.getByTitle('实时标注  P').click()
+  await demo.getByTitle('箭头', { exact: true }).click()
+  await demo.getByTitle('切换颜色').click()
+  await demo.getByTitle('切换粗细').click()
+  await demo.keyboard.press('Control+z')
+  await demo.getByTitle('清空标注').click()
+  const commands = await demo.evaluate(() =>
+    window.recCalls.filter((c) => c.key === 'recording_brush'),
+  )
+  assert.deepEqual(
+    commands.map((c) => c.action),
+    ['set', 'set', 'set', 'set', 'undo', 'clear'],
+  )
+  assert.equal(commands.at(-1).brush.tool, 'arrow')
+  await shot(demo, 'ink-toolbar')
+  assert.ok(
+    await demo.evaluate(() => document.querySelector('.rec-live').scrollWidth <= innerWidth),
+  )
+  await demo.keyboard.press('Escape')
+  await demo.getByTitle('实时标注  P').waitFor()
+  await demo.keyboard.press('p')
+  await demo.locator('.rec-ink-tools').waitFor()
+  await demo.evaluate(() => window.emit('ink-leave', 72))
+  await button(demo, '停止')
+  await demo.setViewportSize({ width: 1100, height: 720 })
+  await demo.getByText('Ctrl + Shift + S', { exact: true }).waitFor()
+  await button(demo, '按键样式')
+  await button(demo, '浅色')
+  await button(demo, '顶部')
+  await demo.waitForFunction(() => document.querySelector('video').readyState >= 2)
+  await demo.getByLabel('按键大小').press('End')
+  assert.ok(
+    await demo.locator('.rec-caption kbd').evaluate((e) => {
+      const text = parseFloat(getComputedStyle(e).fontSize)
+      return text > 30 && e.getBoundingClientRect().height > text * 1.3
+    }),
+  )
+  await shot(demo, 'key-review')
+  await demo.getByLabel('组合键', { exact: true }).uncheck()
+  await demo.locator('.rec-caption').waitFor({ state: 'detached' })
+  await demo.getByLabel('功能与导航键').uncheck()
+  await button(demo, '按键样式')
+  await button(demo, '保存')
+  const style = await demo.evaluate(
+    () => window.recCalls.find((c) => c.key === 'recording_export').edit.hints,
+  )
+  assert.deepEqual(
+    [style.shortcuts, style.navigation, style.light, style.top],
+    [false, false, true, true],
+  )
+  await demo.close()
+  const retry = await make(54)
+  await retry.keyboard.press('g')
+  await retry.getByTitle('摄像头叠加', { exact: true }).click()
+  await button(retry, '启用摄像头')
+  await retry.locator('.rec-lens').waitFor()
+  await button(retry, '录制')
+  await retry.getByTitle('重新录制', { exact: true }).click()
+  await retry.evaluate(() => (window.busyCamera = true))
+  await button(retry, '重新录制')
+  await retry.getByText('摄像头占用中').waitFor()
+  assert.equal(await retry.locator('.rec-lens').count(), 0)
+  await retry.evaluate(() => (window.busyCamera = false))
+  await button(retry, '启用摄像头')
+  await retry.locator('.rec-lens').waitFor()
+  await retry.getByTitle('关闭全部摄像头').click()
+  await retry.locator('.rec-lens').waitFor({ state: 'detached' })
+  await retry.keyboard.press('Escape')
+  await retry.keyboard.press('Escape')
+  await retry.locator('.rec-setup').waitFor({ state: 'detached' })
+  await retry.close()
+
+  // A separate transparent webview receives the same tool command payloads.
+  const surface = await page('ink-71', 800, 530)
+  await surface.waitForFunction(() => window.recCalls.some((c) => c.kind === 'ready'))
+  await attach(surface)
+  await surface.evaluate(() => {
+    const image = document.createElement('video')
+    image.src = 'http://azmedia.localhost/71/preview.mp4'
+    image.style = 'position:fixed;inset:0;width:100%;height:100%;object-fit:fill;z-index:-1'
+    image.muted = true
+    document.body.prepend(image)
+  })
+  await surface.waitForFunction(() => document.querySelector('video').readyState >= 2)
+  const send = (tool, action = 'set', color = '#ff415c') =>
+    surface.evaluate(
+      ({ tool, action, color }) =>
+        window.emit('ink-command', {
+          brush: tool ? { tool, color, size: 4 } : null,
+          action,
+        }),
+      { tool, action, color },
+    )
+  await send('rect')
+  await surface.locator('[data-writing=true]').waitFor()
+  await drag(surface, 41, 207, 649, 259)
+  await send('arrow')
+  await drag(surface, 596, 122, 434, 213)
+  await send('number')
+  await surface.mouse.click(379, 117)
+  await send('highlighter', 'set', '#ffce39')
+  await drag(surface, 72, 310, 198, 310)
+  await send('pen', 'set', '#3157ce')
+  await drag(surface, 65, 400, 270, 385)
+  const visible = async (present) =>
+    surface.waitForFunction((exists) => {
+      const ctx = document.querySelector('.rec-stage>canvas').getContext('2d')
+      return ctx.getImageData(41, 235, 1, 1).data[3] > 0 === exists
+    }, present)
+  await visible(true)
+  await surface.waitForFunction(() => {
+    const ctx = document.querySelector('.rec-stage>canvas').getContext('2d')
+    const pixel = (x, y) => ctx.getImageData(x, y, 1, 1).data
+    return (
+      pixel(370, 117)[0] > 220 &&
+      pixel(370, 117)[3] > 200 &&
+      pixel(461, 198)[0] > 220 &&
+      pixel(114, 310)[3] > 50 &&
+      pixel(114, 310)[3] < 130 &&
+      pixel(128, 395)[2] > 170
+    )
+  })
+  await shot(surface, 'ink-stage')
+  await send('eraser')
+  await surface.mouse.click(41, 235)
+  await visible(false)
+  await surface.keyboard.press('Control+z')
+  await visible(true)
+  await send('pen', 'clear')
+  await visible(false)
+  await send('pen', 'undo')
+  await visible(true)
+  await surface.mouse.click(15, 40, { button: 'right' })
+  await surface.locator('[data-writing=false]').waitFor()
+  await surface.waitForFunction(() => window.recCalls.some((c) => c.kind === 'leave'))
+  await surface.evaluate(() => (window.dropCamera = true))
+  await surface.waitForFunction(() => window.recCalls.some((c) => c.kind === 'lost'))
+  await surface.close()
+  console.log(
+    'PASS camera preview / two devices / drag and rotate / keys and filtering / stage drawing, erase, undo, pass-through and disconnect',
+  )
   const fast = await make(51)
   await button(fast, '录制屏幕')
   await fast.getByLabel('录制模式').selectOption('1')

@@ -15,7 +15,7 @@ pub const VIDEO: &str = "capture.mp4";
 pub const PREVIEW: &str = "preview.mp4";
 pub const CHANNELS: [&str; 2] = ["system.wav", "mic.wav"];
 
-fn encoder() -> Result<Command> {
+pub(super) fn encoder() -> Result<Command> {
     let path = if cfg!(test) {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../node_modules/ffmpeg-static/ffmpeg")
@@ -168,6 +168,7 @@ pub struct Edit {
     pub end: u64,
     pub speed: f64,
     pub volume: [u8; 2],
+    pub hints: Option<super::keys::Style>,
 }
 impl Edit {
     pub fn validate(&self, duration: u64) -> Result<()> {
@@ -280,7 +281,9 @@ pub fn export(
                 .push_str("[a0][a1]amix=inputs=2:normalize=0,alimiter=limit=0.96:latency=1[out];")
         }
     }
-    let copy = edit.format == "mp4"
+    let captions = super::keys::captions(dir, board, edit)?;
+    let copy = captions.is_none()
+        && edit.format == "mp4"
         && edit.start == 0
         && edit.end == duration
         && edit.speed == 1.
@@ -296,7 +299,17 @@ pub fn export(
         } else {
             [540, 960, 1600][quality]
         };
-        filters.push_str(&format!("[0:v]setpts=(PTS-STARTPTS)/{},fps=fps={fps}:round=up,scale=w='min(iw,{width})':h='min(ih,{width})':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos",edit.speed));
+        filters.push_str("[0:v]setpts=PTS-STARTPTS,");
+        if let Some(file) = &captions {
+            // Relative ASCII name avoids treating a drive letter, quote or
+            // comma in the user profile as part of FFmpeg's filter grammar.
+            cmd.current_dir(dir);
+            filters.push_str(&format!(
+                "ass={},",
+                file.path().file_name().unwrap().to_string_lossy()
+            ));
+        }
+        filters.push_str(&format!("setpts=PTS/{},fps=fps={fps}:round=up,scale=w='min(iw,{width})':h='min(ih,{width})':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos",edit.speed));
         if edit.format == "gif" {
             // A per-frame palette keeps memory bounded on long selections.
             filters.push_str(",split[x][y];[x]palettegen=stats_mode=single[p];[y][p]paletteuse=new=1:dither=bayer[v]");
@@ -379,6 +392,7 @@ mod tests {
             cursor: true,
             audio: [true, true],
             quick: false,
+            keys: false,
         }
     }
     #[test]
@@ -416,6 +430,7 @@ mod tests {
             end: 17,
             speed: 1.,
             volume: [80, 100],
+            hints: None,
         };
         assert!(bad.validate(500).is_err());
     }
@@ -480,6 +495,7 @@ mod tests {
                 end,
                 speed,
                 volume: if name == "cut" { [100, 0] } else { [65, 60] },
+                hints: None,
             };
             let dest = dir.join(format!("{name}.{kind}"));
             export(dir, &dest, false, &opts, &edit, &b).unwrap();
@@ -550,6 +566,7 @@ mod tests {
             end: ms,
             speed: 1.,
             volume: [0, 0],
+            hints: None,
         };
         b.abort.store(true, SeqCst);
         assert!(export(dir, &path, true, &opts, &edit, &b).is_err());

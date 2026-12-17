@@ -141,6 +141,13 @@ pub fn record_panel(w: &crate::View, area: Rect, dock: Rect, active: bool) -> Re
     }
     place(w, dock)
 }
+pub fn prepare_stage(w: &crate::View) -> Result<(), String> {
+    extern "C" {
+        fn az_stage_window(handle: *mut c_void);
+    }
+    unsafe { az_stage_window(w.ns_window().map_err(|e| e.to_string())?) }
+    Ok(())
+}
 pub fn request_mic() -> bool {
     unsafe { az_microphone_access() }
 }

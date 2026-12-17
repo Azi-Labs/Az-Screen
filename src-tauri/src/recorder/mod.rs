@@ -1,8 +1,13 @@
 //! A single explicitly started take owns the capture worker and its media.
 //! The webview issues transport commands, never polls for raw video frames.
+pub mod camera;
 mod encode;
+pub mod keys;
 pub mod media;
 mod sound;
+pub mod stage;
+#[cfg(all(test, windows, feature = "smoke"))]
+mod stage_test;
 use crate::{platform, Rect, Status, View};
 use encode::{Edit, CHANNELS, PREVIEW, VIDEO};
 use serde::{Deserialize, Serialize};
@@ -27,6 +32,8 @@ pub struct Options {
     cursor: bool,
     audio: [bool; 2],
     quick: bool,
+    #[serde(default)]
+    keys: bool,
 }
 impl Options {
     fn validate(self) -> Result<Self> {
@@ -47,6 +54,8 @@ pub struct Info {
     height: usize,
     progress: u64,
     options: Options,
+    hints_enabled: bool,
+    hint: Option<String>,
     warning: String,
 }
 #[derive(Default)]
@@ -72,10 +81,13 @@ impl Clock {
 struct Live {
     info: Info,
     clock: Clock,
+    hints: keys::Timeline,
 }
 struct Board {
     live: Mutex<Live>,
     abort: AtomicBool,
+    stage_ready: AtomicBool,
+    stage_error: AtomicBool,
     progress: AtomicU64,
 }
 impl Board {
@@ -89,6 +101,8 @@ impl Board {
             },
             remaining: options.delay,
             options,
+            hints_enabled: options.keys,
+            hint: None,
             ms: 0,
             width: 0,
             height: 0,
@@ -99,8 +113,11 @@ impl Board {
             live: Mutex::new(Live {
                 info,
                 clock: Clock::default(),
+                hints: keys::Timeline::default(),
             }),
             abort: AtomicBool::new(false),
+            stage_ready: AtomicBool::new(true),
+            stage_error: AtomicBool::new(false),
             progress: AtomicU64::new(0),
         }
     }
@@ -109,6 +126,9 @@ impl Board {
         let mut info = live.info.clone();
         if matches!(info.phase, "recording" | "paused" | "stopping") {
             info.ms = live.clock.elapsed(Instant::now()).as_millis() as u64;
+        }
+        if info.hints_enabled && info.phase == "recording" {
+            info.hint = live.hints.latest(info.ms)
         }
         info.progress = self.progress.load(SeqCst);
         info
@@ -136,6 +156,7 @@ impl Board {
         let now = Instant::now();
         match (kind, live.info.phase) {
             ("pause", "recording") => {
+                live.hints.reset();
                 live.clock.pause(now);
                 live.info.phase = "paused";
             }
@@ -150,6 +171,10 @@ impl Board {
             ("cancel", "exporting") => {
                 self.abort.store(true, SeqCst);
             }
+            ("toggle-keys", "recording" | "paused") if live.info.options.keys => {
+                live.info.hints_enabled = !live.info.hints_enabled;
+                live.hints.reset();
+            }
             ("status", _) => {}
             _ => return Err("录制状态已改变，请重试".into()),
         }
@@ -161,6 +186,7 @@ pub struct Run {
     token: u64,
     dir: PathBuf,
     panel: Option<(Rect, Rect)>,
+    stage: stage::Stage,
     board: Arc<Board>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -172,7 +198,14 @@ fn root(app: &AppHandle) -> Result<PathBuf> {
 }
 fn remove(dir: &Path) -> Result<()> {
     // Never traverse a directory or delete an unknown file during recovery.
-    for file in [VIDEO, PREVIEW, CHANNELS[0], CHANNELS[1], META] {
+    for file in [
+        VIDEO,
+        PREVIEW,
+        CHANNELS[0],
+        CHANNELS[1],
+        keys::CAPTIONS,
+        META,
+    ] {
         match fs::remove_file(dir.join(file)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
             _ => {}
@@ -198,9 +231,16 @@ fn recoverable(app: &AppHandle) -> Result<Option<(PathBuf, Options)>> {
             continue;
         }
         let dir = entry.path();
-        if [META, VIDEO, PREVIEW, CHANNELS[0], CHANNELS[1]]
-            .iter()
-            .any(|p| dir.join(p).is_symlink())
+        if [
+            META,
+            VIDEO,
+            PREVIEW,
+            CHANNELS[0],
+            CHANNELS[1],
+            keys::CAPTIONS,
+        ]
+        .iter()
+        .any(|p| dir.join(p).is_symlink())
         {
             continue;
         }
@@ -213,6 +253,8 @@ fn recoverable(app: &AppHandle) -> Result<Option<(PathBuf, Options)>> {
         else {
             continue;
         };
+        // An interrupted export may have left its temporary libass input.
+        let _ = fs::remove_file(dir.join(keys::CAPTIONS));
         return Ok(Some((dir, options)));
     }
     Ok(None)
@@ -285,6 +327,7 @@ fn record_frames(
     let mut writer = encode::Writer::open(dir, w, h, opts.fps)?;
     let mut next_check = Instant::now();
     let mut frames = 0u64;
+    let mut next_keys = Instant::now();
     #[cfg(target_os = "macos")]
     if opts.audio[0] {
         let _ = source.sound();
@@ -293,6 +336,9 @@ fn record_frames(
         let mut live = board.live.lock().unwrap();
         if board.abort.load(SeqCst) {
             return Ok(());
+        }
+        if board.stage_error.load(SeqCst) {
+            return Err("演示画面已中断".into());
         }
         live.info.width = w;
         live.info.height = h;
@@ -336,6 +382,10 @@ fn record_frames(
             if elapsed.as_millis() >= MAX_MS as u128 {
                 return Err("单次录制达到四小时，已停止".into());
             }
+            if opts.keys && now >= next_keys {
+                keys::sample(board);
+                next_keys = now + Duration::from_millis(12);
+            }
             let due = (elapsed.as_nanos() * opts.fps as u128 / 1_000_000_000) as u64 + 1;
             if due <= frames {
                 thread::sleep(Duration::from_millis(3));
@@ -369,6 +419,16 @@ fn record_frames(
     result.and(end)
 }
 fn work(dir: &Path, area: Rect, displays: &[Rect], board: &Arc<Board>) -> Result<()> {
+    let loading = Instant::now();
+    while !board.stage_ready.load(SeqCst) {
+        if board.abort.load(SeqCst) {
+            return Ok(());
+        }
+        if board.stage_error.load(SeqCst) || loading.elapsed() > Duration::from_secs(10) {
+            return Err("摄像头预览未就绪，请重新选择设备".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let until = Instant::now() + Duration::from_secs(board.snapshot().options.delay as u64);
     while Instant::now() < until {
         if board.abort.load(SeqCst) {
@@ -382,6 +442,9 @@ fn work(dir: &Path, area: Rect, displays: &[Rect], board: &Arc<Board>) -> Result
         return Ok(());
     }
     board.live.lock().unwrap().info.phase = "starting";
+    if board.stage_error.load(SeqCst) {
+        return Err("摄像头已断开".into());
+    }
     let result = capture(dir, area, displays, board);
     if board.abort.load(SeqCst) {
         return Ok(());
@@ -410,6 +473,7 @@ fn fail(board: &Board, message: String) {
 impl Run {
     fn restore(&mut self, w: &View) -> Result<()> {
         if let Some((area, full)) = self.panel {
+            self.stage.close(w, self.token);
             platform::record_panel(w, area, full, false)?;
             let _ = w.set_focus();
             self.panel = None;
@@ -457,6 +521,7 @@ pub async fn recording_begin(
     area: Rect,
     dock: Rect,
     options: Options,
+    lenses: Option<Vec<stage::Lens>>,
 ) -> Result<Info> {
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<Status>();
@@ -469,6 +534,9 @@ pub async fn recording_begin(
         }
         st.check(&window, id)?;
         let options = options.validate()?;
+        if options.keys && !keys::access(false) {
+            return Err("请在系统设置中允许输入监控，或关闭按键显示".into());
+        }
         let (full, displays) = {
             let scenes = st.scenes.lock().unwrap();
             let s = scenes.get("shot").filter(|s| s.id == id).ok_or("expired")?;
@@ -486,6 +554,10 @@ pub async fn recording_begin(
         {
             return Err("请在同一显示器内框选至少 32 × 32 的区域".into());
         }
+        let lenses = lenses.unwrap_or_default();
+        let ids: Vec<_> = lenses.iter().map(|l| l.device).collect();
+        let mut stage = stage::Stage::new(id, lenses)?;
+        st.cameras.lock().unwrap().check(id, &ids)?;
         let base = root(&app)?;
         fs::create_dir_all(&base).map_err(|e| e.to_string())?;
         let temp = tempfile::Builder::new()
@@ -503,14 +575,23 @@ pub async fn recording_begin(
         }
         let token = st.next();
         let board = Arc::new(Board::new(token, options));
+        if !ids.is_empty() {
+            board.stage_ready.store(false, SeqCst);
+            if let Err(e) = stage.open(&app, token, area) {
+                let _ = platform::record_panel(&window, area, full, false);
+                return Err(e);
+            }
+        }
         let dir = temp.keep();
         let (b, p) = (board.clone(), dir.clone());
+        let app = app.clone();
         let worker = thread::spawn(move || {
             match std::panic::catch_unwind(|| work(&p, area, &displays, &b)) {
                 Ok(Err(e)) => fail(&b, e),
                 Err(_) => fail(&b, "录制意外中断，请尝试从工作台恢复已录内容".into()),
                 Ok(Ok(())) => {}
             }
+            app.state::<Status>().cameras.lock().unwrap().release(id);
         });
         let info = board.snapshot();
         *slot = Some(Run {
@@ -518,6 +599,7 @@ pub async fn recording_begin(
             token,
             dir,
             panel: Some((area, full)),
+            stage,
             board,
             worker: Some(worker),
         });
@@ -555,6 +637,9 @@ pub async fn recording_op(
         }
         r.board.transport(&kind)?;
         let info = r.board.snapshot();
+        if info.phase == "stopping" {
+            r.stage.close(&window, r.token)
+        }
         if matches!(info.phase, "review" | "failed") {
             r.restore(&window)?;
         }
@@ -578,6 +663,7 @@ pub async fn recording_recover(app: AppHandle, window: View, kind: String) -> Re
             return Ok(None);
         };
         opts.quick = false;
+        opts.keys = false;
         let token = st.next();
         let board = Arc::new(Board::new(token, opts));
         match kind.as_str() {
@@ -596,6 +682,7 @@ pub async fn recording_recover(app: AppHandle, window: View, kind: String) -> Re
             token,
             dir,
             panel: None,
+            stage: stage::Stage::default(),
             board,
             worker: None,
         });
@@ -736,6 +823,7 @@ mod tests {
                 cursor: true,
                 delay: 0,
                 quick: false,
+                keys: false,
             },
         ));
         let reads = Arc::new(AtomicUsize::new(0));
@@ -775,11 +863,20 @@ mod tests {
     fn cleanup_keeps_unrelated_files() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
-        for name in [META, VIDEO, PREVIEW, CHANNELS[0], CHANNELS[1], "notes.txt"] {
+        for name in [
+            META,
+            VIDEO,
+            PREVIEW,
+            CHANNELS[0],
+            CHANNELS[1],
+            keys::CAPTIONS,
+            "notes.txt",
+        ] {
             fs::write(p.join(name), b"fixture").unwrap();
         }
         remove(p).unwrap();
         assert_eq!(fs::read(p.join("notes.txt")).unwrap(), b"fixture");
         assert!(!p.join(VIDEO).exists());
+        assert!(!p.join(keys::CAPTIONS).exists());
     }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke } from '@tauri-apps/api/core'
+import { InkStage } from './Ink'
 import { Home } from './Home'
 import { Card } from './Card'
 import { Editor } from './Editor'
@@ -106,4 +107,6 @@ window.addEventListener('keydown', (e) => {
   )
     e.preventDefault()
 })
-createRoot(document.getElementById('root')!).render(win.label === 'main' ? <Home /> : <Host />)
+createRoot(document.getElementById('root')!).render(
+  win.label === 'main' ? <Home /> : win.label.startsWith('ink-') ? <InkStage /> : <Host />,
+)

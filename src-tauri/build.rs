@@ -38,6 +38,7 @@ fn main() {
             "ScreenCaptureKit",
             "AppKit",
             "CoreGraphics",
+            "CoreImage",
             "Foundation",
             "Vision",
             "CoreMedia",

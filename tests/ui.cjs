@@ -173,7 +173,9 @@ async function run() {
     await p.addInitScript(scrollUI.install)
     await p.addInitScript(mock, { label, scene, base })
     await p.goto('http://127.0.0.1:' + server.address().port)
-    await p.waitForSelector(label === 'main' ? '.hero' : '.editor')
+    await p.waitForSelector(
+      label === 'main' ? '.hero' : label.startsWith('ink-') ? '.rec-stage' : '.editor',
+    )
     return p
   }
   const shot = (p, name) => p.screenshot({ path: output + '/' + name + '.png' })

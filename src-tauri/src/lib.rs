@@ -52,6 +52,7 @@ struct Status {
     capture_lock: Mutex<()>,
     scroll: Mutex<Option<scroll::Run>>,
     recording: Mutex<Option<recorder::Run>>,
+    cameras: Mutex<recorder::camera::Cameras>,
     scroll_stop: std::sync::atomic::AtomicBool,
     copy_lock: Mutex<()>,
     copy_seq: AtomicU64,
@@ -152,7 +153,10 @@ fn begin(app: &AppHandle, id: u64, delay: bool) -> Result<(), String> {
             wait = true;
         }
     }
-    st.scenes.lock().unwrap().remove("shot");
+    let previous = st.scenes.lock().unwrap().remove("shot");
+    if let Some(scene) = previous {
+        st.cameras.lock().unwrap().release(scene.id)
+    }
     if delay {
         for _ in 0..60 {
             if st.active.load(SeqCst) != id {
@@ -385,6 +389,9 @@ fn failed(window: View, app: AppHandle, id: u64, message: String) {
         return;
     }
     let _ = window.hide();
+    if window.label() == "shot" {
+        st.cameras.lock().unwrap().release(id)
+    }
     if let Some(s) = st.scenes.lock().unwrap().remove(window.label()) {
         if s.restored {
             archive::release(&s.key)
@@ -409,6 +416,7 @@ async fn dismiss(
         st.active
             .compare_exchange(id, 0, SeqCst, SeqCst)
             .map_err(|_| "expired")?;
+        st.cameras.lock().unwrap().release(id);
         scroll::clear(&st, &window)?;
         window.hide().map_err(|e| e.to_string())?;
         st.scenes.lock().unwrap().remove("shot");
@@ -758,6 +766,13 @@ pub fn run() {
             pin_option,
             publish,
             ocr::recognize,
+            recorder::stage::recording_stage,
+            recorder::stage::recording_brush,
+            recorder::camera::recording_devices,
+            recorder::camera::recording_camera,
+            recorder::camera::recording_lens,
+            recorder::keys::recording_hints,
+            recorder::keys::recording_key_access,
             recorder::recording_begin,
             recorder::recording_op,
             recorder::recording_recover,
