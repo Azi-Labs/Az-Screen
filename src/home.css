@@ -735,6 +735,27 @@ footer .warn-link {
 .home .row select {
   height: 31px;
 }
+.tr-langs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tr-langs span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.tr-input {
+  width: min(340px, 56%);
+  height: 32px;
+  border: 1px solid var(--edge);
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 0 10px;
+  font: inherit;
+  outline-color: var(--brand);
+  user-select: text;
+}
 .pagination {
   justify-content: center;
   margin: 18px;

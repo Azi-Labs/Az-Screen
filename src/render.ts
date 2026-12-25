@@ -1,5 +1,13 @@
-import { box, intersection, radius, rasterSize, textSize } from './model'
-import type { Scene, Point, Rect, Mark, Tile } from './model'
+import {
+  beautifyPresets,
+  box,
+  intersection,
+  orientedSize,
+  radius,
+  rasterSize,
+  textSize,
+} from './model'
+import type { Beautify, Scene, Point, Rect, Mark, Tile } from './model'
 export type Raster = { tile: Tile; canvas: HTMLCanvasElement }
 type Ctx = CanvasRenderingContext2D
 function canvas(width: number, height: number) {
@@ -242,6 +250,70 @@ export function paint(
   ctx.translate(-region.x, -region.y)
   for (const m of items) drawMark(ctx, m, region)
   ctx.restore()
+}
+export function transformCanvas(
+  source: HTMLCanvasElement,
+  turn = 0,
+  flipX = false,
+  flipY = false,
+) {
+  const t = ((turn % 4) + 4) % 4
+  if (!t && !flipX && !flipY) return source
+  const { w, h } = orientedSize(source.width, source.height, t)
+  const out = canvas(w, h)
+  const ctx = out.getContext('2d')!
+  ctx.save()
+  ctx.translate(w / 2, h / 2)
+  ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1)
+  ctx.rotate((t * Math.PI) / 2)
+  ctx.drawImage(source, -source.width / 2, -source.height / 2)
+  ctx.restore()
+  return out
+}
+function roundedRect(ctx: Ctx, x: number, y: number, w: number, h: number, r: number) {
+  const cr = Math.max(0, Math.min(r, w / 2, h / 2))
+  ctx.beginPath()
+  ctx.moveTo(x + cr, y)
+  ctx.arcTo(x + w, y, x + w, y + h, cr)
+  ctx.arcTo(x + w, y + h, x, y + h, cr)
+  ctx.arcTo(x, y + h, x, y, cr)
+  ctx.arcTo(x, y, x + w, y, cr)
+  ctx.closePath()
+}
+export function beautifyCanvas(source: HTMLCanvasElement, b: Beautify, scale = 1) {
+  if (!b.enabled) return source
+  const k = Math.max(1, scale)
+  const pad = Math.round(b.padding * k)
+  const rad = Math.round(b.radius * k)
+  const sh = Math.round(b.shadow * k)
+  const w = source.width + pad * 2
+  const h = source.height + pad * 2
+  const out = canvas(w, h)
+  const ctx = out.getContext('2d')!
+  const preset = beautifyPresets.find((p) => p.id === b.bg) ?? beautifyPresets[0]
+  if (preset.stops) {
+    const grad = ctx.createLinearGradient(0, 0, w, h)
+    grad.addColorStop(0, preset.stops[0])
+    grad.addColorStop(1, preset.stops[1])
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, w, h)
+  }
+  if (sh > 0) {
+    ctx.save()
+    ctx.shadowColor = 'rgba(11, 20, 44, 0.34)'
+    ctx.shadowBlur = sh * 1.4
+    ctx.shadowOffsetY = Math.round(sh * 0.38)
+    roundedRect(ctx, pad, pad, source.width, source.height, rad)
+    ctx.fillStyle = '#000'
+    ctx.fill()
+    ctx.restore()
+  }
+  ctx.save()
+  roundedRect(ctx, pad, pad, source.width, source.height, rad)
+  ctx.clip()
+  ctx.drawImage(source, pad, pad)
+  ctx.restore()
+  return out
 }
 export function png(c: HTMLCanvasElement): Promise<Blob> {
   return new Promise((resolve, reject) =>

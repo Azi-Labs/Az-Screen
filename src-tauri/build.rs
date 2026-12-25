@@ -46,6 +46,7 @@ fn main() {
             "AudioToolbox",
             "CoreVideo",
             "ApplicationServices",
+            "CFNetwork",
         ] {
             println!("cargo:rustc-link-lib=framework={f}");
         }

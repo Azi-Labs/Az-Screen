@@ -97,7 +97,7 @@ impl Board {
                 p.pass = false;
                 let _ = w.emit_to(w.label(), "recover", ());
             }
-            w.show().map_err(|e| e.to_string())?;
+            platform::show_overlay(&w, false)?;
         } else {
             w.hide().map_err(|e| e.to_string())?;
         }
@@ -124,7 +124,7 @@ pub(super) fn present(w: &View, st: &Status, id: u64) -> Result<(), String> {
     if board.entries.contains_key(&id) {
         return Ok(());
     }
-    w.show().map_err(|e| e.to_string())?;
+    platform::show_overlay(w, false)?;
     board.entries.insert(
         id,
         Entry {
@@ -200,10 +200,8 @@ pub async fn manage_pin(app: AppHandle, id: u64, kind: String) -> Result<(), Str
     board.updated(&app);
     result?;
     if kind == "locate" {
-        app.get_webview_window(&label)
-            .ok_or("贴图已关闭")?
-            .set_focus()
-            .map_err(|e| e.to_string())?;
+        let target = app.get_webview_window(&label).ok_or("贴图已关闭")?;
+        platform::show_overlay(&target, true)?;
     }
     Ok(())
 }
@@ -294,6 +292,7 @@ pub async fn pin_option(
     value: f64,
     ax: f64,
     ay: f64,
+    rotated: Option<bool>,
 ) -> Result<(), String> {
     let mut board = state.board.lock().unwrap();
     let (id, orig) = state
@@ -330,8 +329,13 @@ pub async fn pin_option(
         }
         "resize" => {
             let orig = orig.unwrap_or(b);
+            let (ow, oh) = if rotated.unwrap_or(false) {
+                (orig.h, orig.w)
+            } else {
+                (orig.w, orig.h)
+            };
             let width = value.round().clamp(24., 16384.) as i32;
-            let height = ((width as f64 * orig.h as f64 / orig.w.max(1) as f64).round() as i32)
+            let height = ((width as f64 * oh as f64 / ow.max(1) as f64).round() as i32)
                 .clamp(1, 16384);
             on_screen(
                 Rect {

@@ -1,6 +1,6 @@
 //! F5 keeps the current editor and its undo stack. Stage all monitors under
 //! a distinct frame ID so late shared buffers cannot corrupt a later refresh.
-use super::{platform, Scene, SeqCst, Status, View};
+use super::{is_shot, platform, Scene, SeqCst, Status, View};
 use std::{sync::Arc, thread, time::Duration};
 use tauri::{AppHandle, Manager};
 
@@ -33,7 +33,7 @@ impl Preview {
 }
 
 pub(super) fn pixels(st: &Status, w: &View, id: u64, index: usize) -> Result<Arc<Vec<u8>>, String> {
-    if w.label() == "shot" && id != st.active.load(SeqCst) {
+    if is_shot(w.label()) && id != st.active.load(SeqCst) {
         return st
             .preview
             .lock()
@@ -77,7 +77,8 @@ pub async fn refresh_shot(
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<Status>();
         let _guard = st.capture_lock.lock().unwrap();
-        if window.label() != "shot" {
+        let label = window.label().to_owned();
+        if !is_shot(&label) {
             return Err("此处无法刷新截图".into());
         }
         st.check(&window, id)?;
@@ -108,22 +109,31 @@ pub async fn refresh_shot(
                 // Let the window server finish applying the visibility change.
                 thread::sleep(Duration::from_millis(65));
                 st.check(&window, id)?;
-                let sample = Scene::snapshot(st.next(), Some(&window))?;
+                let mut sample = Scene::snapshot(st.next(), Some(&window))?;
                 st.check(&window, id)?;
                 let mut preview = st.preview.lock().unwrap();
                 let current = st.scenes.lock().unwrap();
-                return preview
-                    .as_mut()
-                    .ok_or("expired")?
-                    .stage(current.get("shot").ok_or("expired")?, sample)
-                    .map(Some);
+                let active = current.get(&label).ok_or("expired")?;
+                // On macOS multi-monitor, each overlay holds a single display slice.
+                if active.displays.len() == 1 && sample.tiles.len() > 1 {
+                    let target = active.bounds;
+                    if let Some(tile) = sample.tiles.into_iter().find(|t| t.bounds == target) {
+                        sample.bounds = target;
+                        sample.displays = vec![target];
+                        sample.windows.retain(|w| w.intersection(target).is_some());
+                        sample.tiles = vec![tile];
+                    } else {
+                        return Err("屏幕布局或缩放已变化，已保留原图，请重新截图".into());
+                    }
+                }
+                return preview.as_mut().ok_or("expired")?.stage(active, sample).map(Some);
             }
             "apply" | "cancel" => {
                 platform::peek(&window, false)?;
                 let preview = st.preview.lock().unwrap().take().ok_or("expired")?;
                 if phase == "apply" {
                     let mut scenes = st.scenes.lock().unwrap();
-                    preview.apply(scenes.get_mut("shot").ok_or("expired")?)?;
+                    preview.apply(scenes.get_mut(&label).ok_or("expired")?)?;
                 }
             }
             _ => return Err("刷新操作无效".into()),

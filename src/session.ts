@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { packPin, scaleFor } from './model'
 import {
   back,
+  beautifyDefaults,
   clamp,
   commit,
   contains,
@@ -14,6 +15,7 @@ import {
   end,
   handles,
   hit,
+  inverseTransformUnit,
   localize,
   offset,
   plus,
@@ -21,10 +23,24 @@ import {
   resize,
   target,
   textSize,
+  transformUnit,
   translate,
+  translateDefaults,
 } from './model'
-import type { History, Mark, PinModel, Point, Rect, Scene, Settings, Style, Tool } from './model'
-import { baseImage, paint, pixel, textRect, type Raster } from './render'
+import type {
+  Beautify,
+  History,
+  Mark,
+  PinModel,
+  Point,
+  Rect,
+  Scene,
+  Settings,
+  Style,
+  Tool,
+  TranslateSettings,
+} from './model'
+import { baseImage, beautifyCanvas, paint, pixel, textRect, transformCanvas, type Raster } from './render'
 import {
   describe,
   managePin,
@@ -89,9 +105,17 @@ export class Session {
   // One frozen scene owns the cache. A fresh capture always starts empty.
   candidates = new Map<string, Rect[]>()
   reading = false
+  translating = false
+  scanning = false
   scrolling = false
   recording = false
   long?: LongImage
+  beautify: Beautify = { ...beautifyDefaults }
+  beautifyOpen = false
+  translatePrefs: TranslateSettings = { ...translateDefaults }
+  turn = 0
+  flipX = false
+  flipY = false
   beginCaptureTool(recording = false) {
     if (
       !this.region ||
@@ -105,6 +129,8 @@ export class Session {
       return
     this.finishText()
     this.stopProbe()
+    this.reading = this.translating = this.scanning = false
+    this.beautifyOpen = false
     this.menu = undefined
     this.panel = false
     if (recording) this.recording = true
@@ -122,7 +148,9 @@ export class Session {
       this.closing ||
       this.gesture ||
       this.typing ||
-      this.reading
+      this.reading ||
+      this.translating ||
+      this.scanning
     )
       return
     const { id, regions } = this.scene
@@ -288,9 +316,19 @@ export class Session {
     this.zoom = s.model?.zoom ?? s.bounds.w / this.normal
     this.opacity = s.model?.opacity ?? 1
     this.compact = s.model?.compact ?? false
+    this.turn = ((s.model?.turn ?? 0) % 4 + 4) % 4
+    this.flipX = !!s.model?.flipX
+    this.flipY = !!s.model?.flipY
+    this.translatePrefs = { ...translateDefaults, ...(prefs.translate ?? {}) }
     this.seq = Math.max(0, ...this.history.items.map((m) => m.id))
     try {
       this.presets = JSON.parse(localStorage.getItem('tools-v1') ?? '{}') ?? {}
+    } catch {}
+    try {
+      const savedBeautify = JSON.parse(localStorage.getItem('beautify-v1') ?? 'null')
+      if (savedBeautify && typeof savedBeautify === 'object') {
+        this.beautify = { ...beautifyDefaults, ...savedBeautify, enabled: false }
+      }
     } catch {}
   }
   get current() {
@@ -368,6 +406,9 @@ export class Session {
     this.stopProbe()
     this.selected = undefined
     this.panel = false
+    this.beautifyOpen = false
+    this.translating = false
+    this.scanning = false
     this.menu = undefined
     this.draggingSpace = false
     this.reading = !this.reading
@@ -377,11 +418,92 @@ export class Session {
     if (this.compact) this.toggleCompact()
     this.render()
   }
-  flattened() {
+  toggleTranslate() {
+    if (this.busy || this.gesture || this.closing || this.scrolling || this.recording) return
+    this.finishText()
+    if (!this.region) this.region = this.area
+    this.stopProbe()
+    this.selected = undefined
+    this.panel = false
+    this.beautifyOpen = false
+    this.reading = false
+    this.scanning = false
+    this.menu = undefined
+    this.draggingSpace = false
+    this.translating = !this.translating
+    if (this.compact && this.translating) this.toggleCompact()
+    this.render()
+  }
+  toggleScan() {
+    if (this.busy || this.gesture || this.closing || this.scrolling || this.recording) return
+    this.finishText()
+    if (!this.region) this.region = this.area
+    this.stopProbe()
+    this.selected = undefined
+    this.panel = false
+    this.beautifyOpen = false
+    this.reading = false
+    this.translating = false
+    this.menu = undefined
+    this.draggingSpace = false
+    this.scanning = !this.scanning
+    if (this.compact && this.scanning) this.toggleCompact()
+    this.render()
+  }
+  toggleBeautifyPanel() {
+    if (this.pin || this.long) return
+    this.panel = false
+    this.beautifyOpen = !this.beautifyOpen
+    if (this.beautifyOpen && !this.beautify.enabled) {
+      this.patchBeautify({ enabled: true })
+      return
+    }
+    this.render()
+  }
+  patchBeautify(patch: Partial<Beautify>) {
+    this.beautify = { ...this.beautify, ...patch }
+    try {
+      const { enabled: _, ...persist } = this.beautify
+      localStorage.setItem('beautify-v1', JSON.stringify(persist))
+    } catch {}
+    this.render()
+  }
+  rotatePin() {
+    if (!this.pin || this.busy) return
+    this.finishText()
+    this.menu = undefined
+    this.turn = (this.turn + 1) % 4
+    this.cache = undefined
+    const rotated = this.turn % 2 === 1
+    const ratio = this.space.h / Math.max(1, this.space.w)
+    const baseW = rotated ? this.normal * ratio : this.normal
+    this.resize(baseW * this.zoom)
+    this.tip(this.turn === 0 ? '已复原方向' : `旋转 ${this.turn * 90}°`)
+    this.render()
+  }
+  flipPin(axis: 'x' | 'y') {
+    if (!this.pin || this.busy) return
+    this.finishText()
+    this.menu = undefined
+    if (axis === 'x') this.flipX = !this.flipX
+    else this.flipY = !this.flipY
+    this.cache = undefined
+    this.tip(axis === 'x' ? '已水平翻转' : '已垂直翻转')
+    this.render()
+  }
+  flattened(includeBeautify = true) {
     const base = this.original()
-    if (!this.history.items.length) return base
-    const image = document.createElement('canvas')
-    paint(image, base, this.long?.current.tile.bounds ?? this.area, this.history.items)
+    let image = base
+    if (this.history.items.length) {
+      image = document.createElement('canvas')
+      paint(image, base, this.long?.current.tile.bounds ?? this.area, this.history.items)
+    }
+    if (this.pin && (this.turn || this.flipX || this.flipY)) {
+      image = transformCanvas(image, this.turn, this.flipX, this.flipY)
+    }
+    if (includeBeautify && !this.pin && !this.long && this.beautify.enabled) {
+      image = beautifyCanvas(image, this.beautify, scaleFor(this.scene, this.area))
+    }
     return image
   }
   checkpoint = () => {
@@ -402,12 +524,20 @@ export class Session {
     return this.gesture?.mode === 'draw' ? [...list, d] : list.map((m) => (m.id === d.id ? d : m))
   }
   get k() {
-    return this.long?.scale ?? innerWidth / this.space.w
+    if (this.long) return this.long.scale
+    const denom = this.pin && this.turn % 2 === 1 ? this.space.h : this.space.w
+    return innerWidth / Math.max(1, denom)
   }
   view(p: Point) {
     if (this.long) {
       const o = this.long.origin
       return { x: o.x + p.x * this.k, y: o.y + p.y * this.k }
+    }
+    if (this.pin && (this.turn || this.flipX || this.flipY)) {
+      const u = (p.x - this.space.x) / Math.max(1, this.space.w)
+      const v = (p.y - this.space.y) / Math.max(1, this.space.h)
+      const mapped = transformUnit(u, v, this.turn, this.flipX, this.flipY)
+      return { x: mapped.u * innerWidth, y: mapped.v * innerHeight }
     }
     return {
       x: (p.x - this.space.x) * this.k,
@@ -419,6 +549,15 @@ export class Session {
   }
   locate(e: { clientX: number; clientY: number }) {
     if (this.long) return this.long.locate({ x: e.clientX, y: e.clientY })
+    if (this.pin && (this.turn || this.flipX || this.flipY)) {
+      const u = clamp(e.clientX / Math.max(1, innerWidth), 0, 1)
+      const v = clamp(e.clientY / Math.max(1, innerHeight), 0, 1)
+      const mapped = inverseTransformUnit(u, v, this.turn, this.flipX, this.flipY)
+      return {
+        x: this.space.x + Math.round(mapped.u * this.space.w),
+        y: this.space.y + Math.round(mapped.v * this.space.h),
+      }
+    }
     return {
       x: this.space.x + Math.round(clamp(e.clientX / innerWidth, 0, 1) * this.space.w),
       y: this.space.y + Math.round(clamp(e.clientY / innerHeight, 0, 1) * this.space.h),
@@ -454,6 +593,9 @@ export class Session {
       zoom: this.zoom,
       normal: this.normal,
       compact: this.compact,
+      ...(this.turn ? { turn: this.turn } : {}),
+      ...(this.flipX ? { flipX: true } : {}),
+      ...(this.flipY ? { flipY: true } : {}),
     }
   }
   async close() {
@@ -490,19 +632,29 @@ export class Session {
         msg = await doc.save(action, this.history.items, this.render)
       } else {
         const r = doc?.current.tile.bounds ?? this.area
+        const beautified = !this.pin && !doc && this.beautify.enabled
+        const at = doc
+          ? { ...r, x: doc.monitor.x, y: doc.monitor.y }
+          : beautified
+            ? {
+                x: r.x - this.beautify.padding,
+                y: r.y - this.beautify.padding,
+                w: r.w + this.beautify.padding * 2,
+                h: r.h + this.beautify.padding * 2,
+              }
+            : r
         const model =
           action === 'pin'
             ? {
-                history: part ? empty() : localize(this.history, r),
+                history: part || beautified ? empty() : localize(this.history, r),
                 opacity: 1,
-                normal: r.w,
+                normal: at.w,
                 compact: false,
                 zoom: 1,
               }
             : undefined
         const ticket = action === 'copy' ? (doc?.takeTicket() ?? reserveCopy()) : undefined
-        const image = model && !part ? this.original() : this.flattened()
-        const at = doc ? { ...r, x: doc.monitor.x, y: doc.monitor.y } : r
+        const image = model && !part && !beautified ? this.original() : this.flattened()
         msg = await output(this.scene, action, at, image, model, ticket)
       }
       this.busy = false
@@ -636,6 +788,7 @@ export class Session {
 
   down(e: React.PointerEvent<HTMLElement>) {
     if (this.busy || this.closing || this.gesture) return
+    if (!this.pin && !document.hasFocus()) void win.setFocus().catch(() => {})
     if (e.button === 1 && this.pin && !this.edit && !this.reading) {
       e.preventDefault()
       this.menu = undefined
@@ -847,6 +1000,7 @@ export class Session {
       return
     }
     if (this.menu) this.menu = undefined
+    else if (this.beautifyOpen) this.beautifyOpen = false
     else if (this.panel) this.panel = false
     else if (this.gesture) {
       this.region = this.gesture.mode === 'new' ? undefined : this.gesture.region
@@ -864,27 +1018,34 @@ export class Session {
     this.render()
   }
   resize(width: number, at?: Point) {
-    void option('resize', width, at ? at.x / innerWidth : 0.5, at ? at.y / innerHeight : 0.5).catch(
-      this.tip,
-    )
+    const rotated = this.pin && this.turn % 2 === 1
+    void option(
+      'resize',
+      width,
+      at ? at.x / innerWidth : 0.5,
+      at ? at.y / innerHeight : 0.5,
+      rotated ? true : undefined,
+    ).catch(this.tip)
   }
   scale(value: number, at?: Point) {
     this.compact = false
+    const ratio = this.pin && this.turn % 2 === 1 ? this.space.h / Math.max(1, this.space.w) : 1
+    const baseW = this.normal * ratio
     this.zoom = clamp(
       value,
-      Math.min(1, Math.max(24 / this.normal, 0.04)),
-      Math.min(12, 16384 / this.normal),
+      Math.min(1, Math.max(24 / baseW, 0.04)),
+      Math.min(12, 16384 / baseW),
     )
-    this.resize(this.normal * this.zoom, at)
+    this.resize(baseW * this.zoom, at)
     this.tip(Math.round(this.zoom * 100) + '%')
   }
   toggleCompact() {
     this.compact = !this.compact
     this.menu = undefined
+    const ratio = this.pin && this.turn % 2 === 1 ? this.space.h / Math.max(1, this.space.w) : 1
+    const baseW = this.normal * ratio
     this.resize(
-      this.compact
-        ? Math.min(160, Math.max(56, Math.round(this.normal * 0.35)))
-        : this.normal * this.zoom,
+      this.compact ? Math.min(160, Math.max(56, Math.round(baseW * 0.35))) : baseW * this.zoom,
     )
     this.render()
   }
@@ -915,8 +1076,8 @@ export class Session {
     }
   }
   wheel = (e: WheelEvent) => {
-    if (this.scrolling || this.recording) return
-    if (e.target instanceof Element && e.target.closest('.readbar, .pin-menu')) return
+    if (this.scrolling || this.recording || this.translating || this.scanning) return
+    if (e.target instanceof Element && e.target.closest('.readbar, .pin-menu, .beautify-panel')) return
     e.preventDefault()
     if (this.busy || this.gesture || this.typing || this.long?.confirm) return
     if (this.long) {
@@ -947,7 +1108,7 @@ export class Session {
       })
   }
   key = (e: KeyboardEvent) => {
-    if (this.scrolling || this.recording) return
+    if (this.scrolling || this.recording || this.translating || this.scanning) return
     if (this.long?.confirm) {
       if (e.key === 'Escape') {
         this.long.confirm = undefined
@@ -992,7 +1153,8 @@ export class Session {
     }
     if (this.busy) return
     if (k === 'escape') {
-      if (this.gesture || this.menu || this.panel || (this.pin && this.edit)) this.cancel()
+      if (this.gesture || this.menu || this.panel || this.beautifyOpen || (this.pin && this.edit))
+        this.cancel()
       else this.dismissEditor()
       return
     }
@@ -1039,7 +1201,10 @@ export class Session {
     }
     if ((k === 'l' || k === 'g') && !mod && !e.repeat && !this.pin && !this.long)
       this.beginCaptureTool(k === 'g')
+    else if ((k === 'q' || (e.altKey && e.code === 'KeyQ')) && (!mod || e.altKey) && !e.repeat)
+      this.toggleTranslate()
     else if (k === 'o' && !mod && !e.repeat) this.toggleRead()
+    else if (this.pin && mod && k === 'r' && !e.repeat) this.rotatePin()
     else if (this.pin && mod && k === 'a') this.toggleRead('select')
     else if (this.pin && !mod && e.shiftKey && k === 'c') this.toggleRead('copy')
     else if (k === 'tab' && this.edit && this.region) {

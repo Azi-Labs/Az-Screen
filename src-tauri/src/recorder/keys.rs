@@ -38,7 +38,7 @@ pub fn access(prompt: bool) -> bool {
 }
 #[tauri::command]
 pub async fn recording_key_access(window: View) -> Result<bool> {
-    if window.label() != "shot" {
+    if !crate::is_shot(window.label()) {
         return Err("expired".into());
     }
     Ok(access(true))

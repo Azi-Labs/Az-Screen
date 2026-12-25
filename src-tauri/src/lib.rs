@@ -3,6 +3,7 @@ pub fn probe() -> Result<usize, String> {
     Ok(platform::grab(None)?.0.len())
 }
 mod archive;
+mod barcode;
 mod controls;
 mod geometry;
 mod io;
@@ -21,6 +22,18 @@ mod settings;
 #[cfg(feature = "smoke")]
 mod smoke;
 mod stitch;
+mod translate;
+
+pub(crate) fn is_shot(label: &str) -> bool {
+    label == "shot" || label.starts_with("shot-")
+}
+pub(crate) fn hide_other_shots(app: &AppHandle, keep: &str) {
+    for (label, w) in app.webview_windows() {
+        if is_shot(&label) && label != keep {
+            let _ = w.hide();
+        }
+    }
+}
 
 use geometry::{Rect, Scene, Tile};
 use serde_json::{json, Value};
@@ -102,7 +115,7 @@ impl Status {
         self.seq.fetch_add(1, SeqCst) + 1
     }
     fn check(&self, w: &View, id: u64) -> Result<(), String> {
-        if w.label() == "shot" && self.active.load(SeqCst) != id {
+        if is_shot(w.label()) && self.active.load(SeqCst) != id {
             return Err("expired".into());
         }
         if self
@@ -117,10 +130,10 @@ impl Status {
             Err("expired".into())
         }
     }
-    fn remember_area(&self, id: u64, area: Rect) {
+    fn remember_area(&self, label: &str, id: u64, area: Rect) {
         let limit = self.prefs.lock().unwrap().history.limit;
         let scenes = self.scenes.lock().unwrap();
-        if let Some(s) = scenes.get("shot").filter(|s| s.id == id) {
+        if let Some(s) = scenes.get(label).filter(|s| s.id == id) {
             self.regions.lock().unwrap().push(s, area, limit)
         }
     }
@@ -143,7 +156,7 @@ fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
-        let _ = w.set_focus();
+        platform::activate_main(&w);
     }
 }
 fn notice(app: &AppHandle, msg: &str) {
@@ -158,7 +171,7 @@ fn notice(app: &AppHandle, msg: &str) {
     let _ = app.emit_to("main", "notice", msg);
 }
 fn overlay(app: &AppHandle, label: &str, pin: bool) -> tauri::Result<View> {
-    WebviewWindowBuilder::new(app, label, WebviewUrl::default())
+    let w = WebviewWindowBuilder::new(app, label, WebviewUrl::default())
         .title(if pin {
             "Az-Screen · 贴图"
         } else {
@@ -175,7 +188,9 @@ fn overlay(app: &AppHandle, label: &str, pin: bool) -> tauri::Result<View> {
         .skip_taskbar(true)
         .decorations(false)
         .visible_on_all_workspaces(true)
-        .build()
+        .build()?;
+    let _ = platform::prepare_overlay(&w);
+    Ok(w)
 }
 fn begin(app: &AppHandle, id: u64, delay: bool, repeat: bool) -> Result<(), String> {
     let st = app.state::<Status>();
@@ -185,12 +200,24 @@ fn begin(app: &AppHandle, id: u64, delay: bool, repeat: bool) -> Result<(), Stri
     }
     let foreground = platform::foreground();
     let w = app.get_webview_window("shot").ok_or("取景窗口不可用")?;
-    scroll::clear(&st, &w)?;
+    scroll::clear(app, &st)?;
     let mut wait = false;
-    if w.is_visible().unwrap_or(false) {
-        w.hide().map_err(|e| e.to_string())?;
-        wait = true
-    } else {
+    let shots: Vec<View> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| is_shot(label))
+        .map(|(_, view)| view)
+        .collect();
+    let mut any_visible = false;
+    for view in &shots {
+        if view.is_visible().unwrap_or(false) {
+            view.hide().map_err(|e| e.to_string())?;
+            any_visible = true;
+            wait = true;
+        }
+        refresh::reset(&st, view)?;
+    }
+    if !any_visible {
         st.focus.store(foreground, SeqCst);
     }
     if let Some(home) = app.get_webview_window("main") {
@@ -199,10 +226,14 @@ fn begin(app: &AppHandle, id: u64, delay: bool, repeat: bool) -> Result<(), Stri
             wait = true;
         }
     }
-    refresh::reset(&st, &w)?;
-    let previous = st.scenes.lock().unwrap().remove("shot");
-    if let Some(scene) = previous {
-        st.cameras.lock().unwrap().release(scene.id)
+    {
+        let mut scenes = st.scenes.lock().unwrap();
+        let keys: Vec<String> = scenes.keys().filter(|k| is_shot(k)).cloned().collect();
+        for key in keys {
+            if let Some(scene) = scenes.remove(&key) {
+                st.cameras.lock().unwrap().release(scene.id);
+            }
+        }
     }
     if delay {
         for _ in 0..60 {
@@ -223,10 +254,67 @@ fn begin(app: &AppHandle, id: u64, delay: bool, repeat: bool) -> Result<(), Stri
     if st.active.load(SeqCst) != id {
         return Ok(());
     }
-    platform::place(&w, scene.bounds)?;
-    st.scenes.lock().unwrap().insert("shot".to_string(), scene);
-    app.emit_to("shot", "scene", id)
-        .map_err(|e| e.to_string())?;
+    // On macOS, separate Spaces per monitor clip a single NSWindow spanning
+    // multiple displays. Present one native overlay window per display instead.
+    if cfg!(target_os = "macos") && scene.tiles.len() > 1 {
+        let mut targets = Vec::with_capacity(scene.tiles.len());
+        for (idx, tile) in scene.tiles.iter().enumerate() {
+            let label = if idx == 0 {
+                "shot".to_string()
+            } else {
+                format!("shot-{idx}")
+            };
+            let view = match app.get_webview_window(&label) {
+                Some(existing) => existing,
+                None => overlay(app, &label, false).map_err(|e| e.to_string())?,
+            };
+            let area = tile.bounds;
+            let windows = scene
+                .windows
+                .iter()
+                .filter_map(|r| r.intersection(area))
+                .collect();
+            let regions = scene
+                .regions
+                .iter()
+                .copied()
+                .filter(|r| r.intersection(area) == Some(*r))
+                .collect();
+            let display_scene = Scene {
+                id,
+                bounds: area,
+                displays: vec![area],
+                windows,
+                tiles: vec![tile.clone()],
+                cursor: scene.cursor,
+                model: None,
+                pin: false,
+                card: None,
+                restored: false,
+                key: String::new(),
+                capture_ms: scene.capture_ms,
+                regions,
+                repeat: repeat && area.contains(scene.cursor[0], scene.cursor[1]),
+            };
+            platform::place(&view, area)?;
+            targets.push((label, display_scene));
+        }
+        {
+            let mut scenes = st.scenes.lock().unwrap();
+            for (label, s) in &targets {
+                scenes.insert(label.clone(), s.clone());
+            }
+        }
+        for (label, _) in targets {
+            app.emit_to(&label, "scene", id)
+                .map_err(|e| e.to_string())?;
+        }
+    } else {
+        platform::place(&w, scene.bounds)?;
+        st.scenes.lock().unwrap().insert("shot".to_string(), scene);
+        app.emit_to("shot", "scene", id)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 fn pin(app: &AppHandle, mut scene: Scene) -> Result<(), String> {
@@ -345,16 +433,19 @@ async fn shared_frame(
 #[tauri::command]
 async fn present(window: View, state: State<'_, Status>, id: u64) -> Result<(), String> {
     state.check(&window, id)?;
-    let (bounds, displays, pin) = {
+    let (bounds, displays, pin, cursor) = {
         let scenes = state.scenes.lock().unwrap();
         let s = scenes
             .get(window.label())
             .filter(|s| s.id == id)
             .ok_or("expired")?;
-        (s.bounds, s.displays.clone(), s.pin)
+        (s.bounds, s.displays.clone(), s.pin, s.cursor)
     };
-    if !pin && platform::displays() != displays {
-        return Err("屏幕布局变化，请重新截图".into());
+    if !pin {
+        let current = platform::displays();
+        if !displays.iter().all(|d| current.contains(d)) {
+            return Err("屏幕布局变化，请重新截图".into());
+        }
     }
     platform::place(&window, bounds)?;
     state.check(&window, id)?;
@@ -369,8 +460,27 @@ async fn present(window: View, state: State<'_, Status>, id: u64) -> Result<(), 
     if pin {
         pinboard::present(&window, &state, id)?;
     } else {
-        window.show().map_err(|e| e.to_string())?;
-        window.set_focus().map_err(|e| e.to_string())?;
+        let focus = if cfg!(target_os = "macos") {
+            let shots: Vec<Rect> = state
+                .scenes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, s)| is_shot(k) && s.id == id)
+                .map(|(_, s)| s.bounds)
+                .collect();
+            if shots.len() <= 1 {
+                true
+            } else if bounds.contains(cursor[0], cursor[1]) {
+                true
+            } else {
+                window.label() == "shot"
+                    && !shots.iter().any(|r| r.contains(cursor[0], cursor[1]))
+            }
+        } else {
+            true
+        };
+        platform::show_overlay(&window, focus)?;
     }
     if let Some(tx) = state.pending.lock().unwrap().remove(&id) {
         let _ = tx.try_send(());
@@ -384,10 +494,12 @@ async fn failed(window: View, app: AppHandle, id: u64, message: String) {
         return;
     }
     let _ = window.hide();
-    if window.label() == "shot" {
-        st.cameras.lock().unwrap().release(id)
-    }
-    if let Some(s) = st.scenes.lock().unwrap().remove(window.label()) {
+    if is_shot(window.label()) {
+        hide_other_shots(&app, "");
+        st.cameras.lock().unwrap().release(id);
+        let mut scenes = st.scenes.lock().unwrap();
+        scenes.retain(|k, _| !is_shot(k));
+    } else if let Some(s) = st.scenes.lock().unwrap().remove(window.label()) {
         if s.restored {
             archive::release(&s.key)
         }
@@ -408,14 +520,18 @@ async fn dismiss(
 ) -> Result<(), String> {
     let st = app.state::<Status>();
     st.check(&window, id)?;
-    if window.label() == "shot" {
+    if is_shot(window.label()) {
         st.active
             .compare_exchange(id, 0, SeqCst, SeqCst)
             .map_err(|_| "expired")?;
         st.cameras.lock().unwrap().release(id);
-        scroll::clear(&st, &window)?;
-        window.hide().map_err(|e| e.to_string())?;
-        st.scenes.lock().unwrap().remove("shot");
+        scroll::clear(&app, &st)?;
+        for (label, w) in app.webview_windows() {
+            if is_shot(&label) {
+                let _ = w.hide();
+            }
+        }
+        st.scenes.lock().unwrap().retain(|k, _| !is_shot(k));
         #[cfg(feature = "smoke")]
         if smoke::on() {
             return Ok(());
@@ -480,18 +596,24 @@ async fn publish(
                 }
                 let _serial = state.clipboard.claim(packet.ticket.unwrap_or_default())?;
                 state.check(&window, packet.id)?;
-                io::copy(&image)
+                let scale = platform::scale_at(packet.at.x, packet.at.y);
+                io::copy_png(&png, &image, scale)
             }
             "quick" => io::save(&app, &png, false),
             "save" => {
                 let _ = window.set_always_on_top(false);
                 let result = io::save(&app, &png, true);
-                let _ = window.set_always_on_top(true);
+                platform::restore_level(&window);
                 result
             }
             "pin" => {
                 let image = io::to_image(&png)?;
-                let at = packet.at;
+                let mut at = packet.at;
+                if packet.long {
+                    let scale = platform::scale_at(at.x, at.y);
+                    at.w = ((at.w as f64) / scale).round().max(1.0) as i32;
+                    at.h = ((at.h as f64) / scale).round().max(1.0) as i32;
+                }
                 let tile = Tile::new(
                     at,
                     image.width() as usize,
@@ -510,7 +632,8 @@ async fn publish(
                     {
                         pinned.bounds = pinned.bounds.fitted(screen);
                         if let Some(model) = pinned.model.as_mut() {
-                            model["zoom"] = json!(pinned.bounds.w as f64 / at.w as f64);
+                            model["normal"] = json!(at.w);
+                            model["zoom"] = json!(pinned.bounds.w as f64 / at.w.max(1) as f64);
                         }
                     }
                 }
@@ -534,8 +657,8 @@ async fn publish(
             _ => Err("未知操作".into()),
         };
         let published = result.as_ref().is_ok_and(|msg| !msg.is_empty());
-        if published && window.label() == "shot" && !packet.long {
-            state.remember_area(packet.id, packet.at)
+        if published && is_shot(window.label()) && !packet.long {
+            state.remember_area(window.label(), packet.id, packet.at)
         }
         if published && packet.action != "pin" {
             let kind = match packet.action.as_str() {
@@ -582,11 +705,9 @@ fn write_text(
     io::validate_text(&value)?;
     let _serial = state.clipboard.claim(ticket)?;
     state.check(&window, id)?;
-    arboard::Clipboard::new()
-        .and_then(|mut c| c.set_text(value))
-        .map_err(|_| "暂时无法复制文字".to_string())?;
-    if let Some(area) = at.filter(|_| window.label() == "shot") {
-        state.remember_area(id, area);
+    platform::clipboard_write_text(&value)?;
+    if let Some(area) = at.filter(|_| is_shot(window.label())) {
+        state.remember_area(window.label(), id, area);
     }
     Ok(())
 }
@@ -604,9 +725,7 @@ fn copy_color(
     }
     let _serial = state.clipboard.claim(ticket)?;
     state.check(&window, id)?;
-    arboard::Clipboard::new()
-        .and_then(|mut c| c.set_text(value))
-        .map_err(|e| e.to_string())
+    platform::clipboard_write_text(&value)
 }
 struct RecordingMenu {
     pause: MenuItem<tauri::Wry>,
@@ -697,10 +816,16 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main(app)
         }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--silent"]),
+        ))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(Status::default())
         .register_asynchronous_uri_scheme_protocol("azmedia", recorder::media::respond)
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             #[cfg(feature = "smoke")]
             if smoke::on() {
                 return smoke::start(app.handle()).map_err(Into::into);
@@ -711,13 +836,18 @@ pub fn run() {
             }
             tray(app.handle())?;
             overlay(app.handle(), "shot", false)?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+            let silent = std::env::args().any(|a| a == "--silent");
+            let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title("Az-Screen")
                 .inner_size(910., 610.)
                 .min_inner_size(720., 520.)
                 .center()
+                .visible(!silent)
                 .decorations(false)
                 .build()?;
+            if !silent {
+                platform::activate_main(&main);
+            }
             Ok(())
         })
         .on_window_event(|w, event| {
@@ -746,6 +876,10 @@ pub fn run() {
             pinboard::pin_option,
             publish,
             ocr::recognize,
+            barcode::scan_codes,
+            barcode::open_link,
+            translate::translate_texts,
+            translate::translate_image,
             recorder::stage::recording_stage,
             recorder::stage::recording_brush,
             recorder::camera::recording_devices,

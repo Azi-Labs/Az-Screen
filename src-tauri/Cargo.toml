@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 serde = {version="1",features= ["derive"] }
@@ -25,12 +26,18 @@ sha2 = "0.10"
 arboard = "3.6"
 time = { version="0.3", features= ["local-offset"] }
 rfd = { version="0.16", default-features=false }
-image = { version="0.25", default-features=false, features= ["png", "jpeg"] }
+image = { version="0.25", default-features=false, features= ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip", "json", "socks-proxy"] }
+rxing = { version = "0.9", default-features = false, features = ["image", "decoders", "qrcode", "oned", "datamatrix", "aztec", "pdf417", "multi_barcode_readers", "encoding_rs"] }
+base64 = "0.22"
+
+[dev-dependencies]
+rxing = { version = "0.9", default-features = false, features = ["image", "decoders", "encoders", "qrcode", "oned", "datamatrix", "aztec", "pdf417", "multi_barcode_readers", "encoding_rs"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com="0.39.1"
 windows-core="0.62.2"
-windows = { version="0.62.2", features=["Globalization","Graphics_Imaging","Media_Ocr","Storage_Streams","Win32_Foundation","Win32_System_Com","Win32_System_WinRT","Win32_UI_Accessibility"] }
+windows = { version="0.62.2", features= ["Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Accessibility"] }
 windows-sys = { version="0.61", features= ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading"] }
 xcap= { version="0.10",optional=true }
 [features]
@@ -39,7 +46,9 @@ probe-wgc= ["probe", "xcap/wgc"]
 smoke= []
 
 [profile.release]
-strip = true
+strip = "symbols"
+[profile.release.build-override]
+strip = false
 [profile.dev]
 debug=0
 [profile.dev.package.png]

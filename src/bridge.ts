@@ -25,6 +25,14 @@ export function describe(error: unknown) {
 }
 export type Action = 'copy' | 'save' | 'quick' | 'pin'
 export type Line = Rect & { text: string; confidence?: number }
+export type Code = Rect & { format: string; text: string; url: boolean }
+export type TranslateResult = {
+  items: string[]
+  detected: string
+  target: string
+  provider: string
+  mode: 'blocks' | 'vision'
+}
 // Reserve in click order, before PNG encoding, OCR, or video export can reorder two windows.
 export const reserveCopy = () => invoke<number>('reserve_copy').catch(() => 0)
 export async function output(
@@ -41,6 +49,30 @@ export async function output(
 export function recognize(scene: Scene, at: Rect, canvas: HTMLCanvasElement, record = false) {
   return packet(scene, record ? 'record' : 'ocr', at, canvas).then((body) =>
     invoke<Line[]>('recognize', body),
+  )
+}
+export function scanCodes(scene: Scene, at: Rect, canvas: HTMLCanvasElement) {
+  return packet(scene, 'ocr', at, canvas).then((body) => invoke<Code[]>('scan_codes', body))
+}
+export function openLink(url: string) {
+  return invoke<void>('open_link', { url })
+}
+export function translateTexts(
+  id: number,
+  texts: string[],
+  provider?: string,
+  target?: string,
+) {
+  return invoke<TranslateResult>('translate_texts', { id, texts, provider, target })
+}
+export function translateImage(
+  scene: Scene,
+  at: Rect,
+  canvas: HTMLCanvasElement,
+  target?: string,
+) {
+  return packet(scene, 'ocr', at, canvas, target ? ({ target } as unknown as PinModel) : undefined).then(
+    (body) => invoke<TranslateResult>('translate_image', body),
   )
 }
 export const writeText = async (id: number, value: string, pending = reserveCopy(), at?: Rect) =>
@@ -66,7 +98,7 @@ async function packet(
       action,
       at: bounds,
       long: scene.long,
-      model: model ? packPin(model) : undefined,
+      model: model ? ('history' in model ? packPin(model) : model) : undefined,
     }),
   )
   const len = new ArrayBuffer(4)
@@ -77,8 +109,10 @@ async function packet(
 // Wheel and key repeats can arrive faster than a native resize. Keep each
 // pin's operations in input order, even if one of them fails.
 let pendingOption = Promise.resolve()
-export function option(kind: string, value: number, ax = 0.5, ay = 0.5) {
-  const result = pendingOption.then(() => invoke<void>('pin_option', { kind, value, ax, ay }))
+export function option(kind: string, value: number, ax = 0.5, ay = 0.5, rotated?: boolean) {
+  const result = pendingOption.then(() =>
+    invoke<void>('pin_option', { kind, value, ax, ay, ...(rotated !== undefined ? { rotated } : {}) }),
+  )
   pendingOption = result.catch(() => {})
   return result
 }

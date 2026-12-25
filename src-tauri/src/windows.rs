@@ -281,6 +281,94 @@ pub fn share(
         Ok(())
     }
 }
+pub fn scale_at(_x: i32, _y: i32) -> f64 {
+    1.0
+}
+pub fn prepare_overlay(_w: &tauri::WebviewWindow) -> Result<(), String> {
+    Ok(())
+}
+pub fn show_overlay(w: &tauri::WebviewWindow, focus: bool) -> Result<(), String> {
+    w.show().map_err(|e| e.to_string())?;
+    if focus {
+        w.set_focus().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+pub fn activate_main(w: &tauri::WebviewWindow) {
+    let _ = w.set_focus();
+}
+pub fn restore_level(w: &tauri::WebviewWindow) {
+    let _ = w.set_always_on_top(true);
+}
+pub fn clipboard_write_image(
+    _png: &[u8],
+    image: &image::RgbaImage,
+    _scale: f64,
+) -> Result<String, String> {
+    for delay in [0, 25, 60, 120] {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        if arboard::Clipboard::new()
+            .and_then(|mut clip| {
+                clip.set_image(arboard::ImageData {
+                    width: image.width() as usize,
+                    height: image.height() as usize,
+                    bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+                })
+            })
+            .is_ok()
+        {
+            return Ok("已复制".into());
+        }
+    }
+    Err("剪贴板正被占用，请稍后重试".into())
+}
+pub fn clipboard_read_image() -> Option<Result<image::RgbaImage, String>> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    if let Ok(img) = clipboard.get_image() {
+        return Some(
+            image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+                .ok_or_else(|| "剪贴板图像尺寸无效".into()),
+        );
+    }
+    if let Ok(files) = clipboard.get().file_list() {
+        for path in files {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase);
+            if matches!(
+                ext.as_deref(),
+                Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff")
+            ) && path.metadata().is_ok_and(|m| m.len() > 0 && m.len() <= 64 * 1024 * 1024)
+            {
+                return Some(
+                    image::open(&path)
+                        .map(|v| v.into_rgba8())
+                        .map_err(|_| "无法读取剪贴板中的图片文件".into()),
+                );
+            }
+        }
+    }
+    None
+}
+pub fn clipboard_write_text(text: &str) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut c| c.set_text(text))
+        .map_err(|_| "暂时无法复制文字".to_string())
+}
+pub fn system_proxy() -> Option<String> {
+    None
+}
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开链接 · {e}"))
+}
 pub fn restore(hwnd: usize) {
     unsafe {
         let f = GetForegroundWindow();

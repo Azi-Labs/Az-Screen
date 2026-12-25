@@ -4,9 +4,11 @@ import { RefreshCw } from 'lucide-react'
 import { Recorder } from './Recorder'
 import { ScrollCapture, DocumentBar } from './ScrollCapture'
 import { Reader } from './Reader'
-import { describe, output as sendOutput, recognize, useEvent } from './bridge'
-import { box, clamp, handles, rasterSize, textSize, type Rect } from './model'
-import { paint, pixel, font, textRect, damage } from './render'
+import { Translator } from './Translator'
+import { CodeScanner } from './CodeScanner'
+import { describe, output as sendOutput, recognize, useEvent, win } from './bridge'
+import { beautifyPresets, box, clamp, handles, rasterSize, textSize, type Rect } from './model'
+import { paint, pixel, font, textRect, damage, transformCanvas } from './render'
 import { Session, type Props } from './session'
 import { Toolbar, PinControls, viewport } from './Toolbar'
 function position(r: Rect) {
@@ -173,7 +175,9 @@ export function Editor(props: Props) {
     output = useRef<HTMLCanvasElement>(null)
   const previous = useRef(s.draft)
   const r = s.area,
-    showPaint = !!(s.history.items.length || s.draft)
+    pinTransformed = !!(s.pin && (s.turn || s.flipX || s.flipY)),
+    beautifyActive = !s.pin && !s.long && !!s.region && s.beautify.enabled,
+    showPaint = !!(s.history.items.length || s.draft || pinTransformed || beautifyActive)
   const [w, h] = [innerWidth, innerHeight]
   useLayoutEffect(() => {
     const parent = background.current!
@@ -193,13 +197,39 @@ export function Editor(props: Props) {
     const old = previous.current
     previous.current = s.draft
     if (!showPaint || !output.current) return
-    const patch = old && s.draft && old.id === s.draft.id ? damage(old, s.draft) : undefined
+    const patch =
+      !pinTransformed && old && s.draft && old.id === s.draft.id ? damage(old, s.draft) : undefined
     try {
-      paint(output.current, s.original(), s.long?.current.tile.bounds ?? r, s.items, patch)
+      if (pinTransformed) {
+        const scratch = document.createElement('canvas')
+        paint(scratch, s.original(), s.long?.current.tile.bounds ?? r, s.items)
+        const transformed = transformCanvas(scratch, s.turn, s.flipX, s.flipY)
+        output.current.width = transformed.width
+        output.current.height = transformed.height
+        output.current.getContext('2d')!.drawImage(transformed, 0, 0)
+      } else {
+        paint(output.current, s.original(), s.long?.current.tile.bounds ?? r, s.items, patch)
+      }
     } catch (e) {
       s.tip(e)
     }
-  }, [s, s.rasters, s.history, s.draft, s.typing, showPaint, r.x, r.y, r.w, r.h])
+  }, [
+    s,
+    s.rasters,
+    s.history,
+    s.draft,
+    s.typing,
+    showPaint,
+    beautifyActive,
+    pinTransformed,
+    s.turn,
+    s.flipX,
+    s.flipY,
+    r.x,
+    r.y,
+    r.w,
+    r.h,
+  ])
   useEvent('tauri://move', () => {
     if (s.pin) schedule()
   })
@@ -211,7 +241,7 @@ export function Editor(props: Props) {
   useEffect(() => {
     if (s.pin) schedule()
     return () => clearTimeout(timer.current)
-  }, [s, s.history, s.opacity, s.compact, s.zoom])
+  }, [s, s.history, s.opacity, s.compact, s.zoom, s.turn, s.flipX, s.flipY])
   useEvent('close-pin', () => {
     if (!s.scrolling && !s.recording) void s.close()
   })
@@ -301,6 +331,11 @@ export function Editor(props: Props) {
       <div
         className="stage"
         style={{ cursor: s.cursor }}
+        onPointerEnter={() => {
+          if (!s.pin && !s.region && !s.busy && !document.hasFocus()) {
+            void win.setFocus().catch(() => {})
+          }
+        }}
         onPointerDown={(e) => s.down(e)}
         onPointerMove={(e) => s.move(e)}
         onPointerUp={(e) => s.up(e)}
@@ -319,9 +354,39 @@ export function Editor(props: Props) {
               visibility: (s.pin || s.long) && showPaint ? 'hidden' : 'visible',
             }}
           />
-          {showPaint && <canvas className="composite" ref={output} style={position(crop)} />}
+          {!beautifyActive && showPaint && (
+            <canvas className="composite" ref={output} style={position(crop)} />
+          )}
         </div>
         {!s.pin && !s.long && <Selection s={s} />}
+        {beautifyActive && (
+          <div
+            className="beautify-preview"
+            style={{
+              left: crop.x - s.beautify.padding * s.k,
+              top: crop.y - s.beautify.padding * s.k,
+              width: crop.w + s.beautify.padding * 2 * s.k,
+              height: crop.h + s.beautify.padding * 2 * s.k,
+              background:
+                (beautifyPresets.find((p) => p.id === s.beautify.bg) ?? beautifyPresets[0]).css,
+            }}
+          />
+        )}
+        {beautifyActive && showPaint && (
+          <canvas
+            className="composite"
+            ref={output}
+            style={{
+              ...position(crop),
+              zIndex: 2,
+              borderRadius: s.beautify.radius * s.k,
+              boxShadow:
+                s.beautify.shadow > 0
+                  ? `0 ${Math.round(s.beautify.shadow * 0.38 * s.k)}px ${Math.round(s.beautify.shadow * 1.4 * s.k)}px rgba(11, 20, 44, 0.34)`
+                  : 'none',
+            }}
+          />
+        )}
         {!s.pass && <Focus s={s} />}
       </div>
       {s.recording && (
@@ -336,12 +401,20 @@ export function Editor(props: Props) {
       {s.scrolling && <ScrollCapture s={s} prefs={props.prefs} Editor={Editor} />}
       {s.long && <DocumentBar s={s} />}
       {s.typing && <Input s={s} />}
-      {(s.reading || (s.prepared && !s.edit && !s.compact && !props.prefs.manual_ocr)) && (
-        <Reader s={s} />
-      )}
+      {s.translating && <Translator s={s} />}
+      {s.scanning && <CodeScanner s={s} />}
+      {(s.reading ||
+        (s.prepared &&
+          !s.edit &&
+          !s.compact &&
+          !s.translating &&
+          !s.scanning &&
+          !props.prefs.manual_ocr)) && <Reader s={s} />}
       {!s.scrolling &&
         !s.recording &&
         !s.reading &&
+        !s.translating &&
+        !s.scanning &&
         s.region &&
         s.edit &&
         !s.gesture &&
@@ -349,7 +422,7 @@ export function Editor(props: Props) {
         !s.pass &&
         !s.menu &&
         !s.hideBar && <Toolbar s={s} />}
-      {!s.reading && s.pin && <PinControls s={s} />}
+      {!s.reading && !s.translating && !s.scanning && s.pin && <PinControls s={s} />}
       {!s.menu && (s.notice || s.busy) && (
         <div
           role="status"

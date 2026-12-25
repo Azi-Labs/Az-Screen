@@ -6,10 +6,114 @@ extern "C" {
     fn az_displays(ctx: *mut c_void, add: Windows);
     fn az_grab(ctx: *mut c_void, add: Windows, pixels: Pixels) -> i32;
     fn az_position(handle: *mut c_void, rect: Rect, set: bool) -> Rect;
+    fn az_prepare_overlay(handle: *mut c_void);
+    fn az_show_overlay(handle: *mut c_void, focus: bool);
+    fn az_activate_main(handle: *mut c_void);
+    fn az_restore_level(handle: *mut c_void);
+    fn az_display_scale(x: i32, y: i32) -> f64;
+    fn az_clipboard_write_image(
+        png: *const u8,
+        len: usize,
+        width: usize,
+        height: usize,
+        scale: f64,
+    ) -> bool;
+    fn az_clipboard_read_image(
+        ctx: *mut c_void,
+        emit: extern "C" fn(*mut c_void, *const u8, usize),
+    ) -> bool;
+    fn az_clipboard_write_text(utf8: *const std::ffi::c_char) -> bool;
+    fn az_system_proxy(buf: *mut u8, cap: usize) -> usize;
     fn az_peek(handle: *mut c_void, active: bool);
     fn az_cursor() -> Rect;
     fn az_foreground() -> usize;
     fn az_restore(pid: usize);
+}
+pub fn scale_at(x: i32, y: i32) -> f64 {
+    unsafe { az_display_scale(x, y) }.max(1.0)
+}
+pub fn prepare_overlay(w: &tauri::WebviewWindow) -> Result<(), String> {
+    let h = w.ns_window().map_err(|e| e.to_string())?;
+    unsafe { az_prepare_overlay(h) };
+    Ok(())
+}
+pub fn show_overlay(w: &tauri::WebviewWindow, focus: bool) -> Result<(), String> {
+    let h = w.ns_window().map_err(|e| e.to_string())?;
+    unsafe { az_show_overlay(h, focus) };
+    Ok(())
+}
+pub fn activate_main(w: &tauri::WebviewWindow) {
+    if let Ok(h) = w.ns_window() {
+        unsafe { az_activate_main(h) };
+    }
+}
+pub fn restore_level(w: &tauri::WebviewWindow) {
+    if let Ok(h) = w.ns_window() {
+        unsafe { az_restore_level(h) };
+    }
+}
+pub fn clipboard_write_image(
+    png: &[u8],
+    image: &image::RgbaImage,
+    scale: f64,
+) -> Result<String, String> {
+    if unsafe {
+        az_clipboard_write_image(
+            png.as_ptr(),
+            png.len(),
+            image.width() as usize,
+            image.height() as usize,
+            scale,
+        )
+    } {
+        Ok("已复制".into())
+    } else {
+        Err("剪贴板正被占用，请稍后重试".into())
+    }
+}
+extern "C" fn collect_bytes(ctx: *mut c_void, p: *const u8, len: usize) {
+    if !p.is_null() && len > 0 {
+        let buf = unsafe { &mut *(ctx.cast::<Vec<u8>>()) };
+        buf.extend_from_slice(unsafe { std::slice::from_raw_parts(p, len) });
+    }
+}
+pub fn clipboard_read_image() -> Option<Result<image::RgbaImage, String>> {
+    let mut raw = Vec::new();
+    let ok = unsafe { az_clipboard_read_image((&mut raw as *mut Vec<u8>).cast(), collect_bytes) };
+    if !ok || raw.is_empty() {
+        return None;
+    }
+    Some(
+        image::load_from_memory(&raw)
+            .map(|v| v.into_rgba8())
+            .map_err(|_| "剪贴板图片格式不受支持".into()),
+    )
+}
+pub fn clipboard_write_text(text: &str) -> Result<(), String> {
+    let c = std::ffi::CString::new(text).map_err(|_| "文字包含无效空字符".to_string())?;
+    if unsafe { az_clipboard_write_text(c.as_ptr()) } {
+        Ok(())
+    } else {
+        Err("暂时无法复制文字".into())
+    }
+}
+pub fn system_proxy() -> Option<String> {
+    let mut buf = [0u8; 512];
+    let n = unsafe { az_system_proxy(buf.as_mut_ptr(), buf.len()) };
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    std::str::from_utf8(&buf[..n]).ok().map(str::to_owned)
+}
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开链接 · {e}"))
 }
 pub fn cursor() -> [i32; 2] {
     let p = unsafe { az_cursor() };

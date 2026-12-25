@@ -126,7 +126,10 @@ function plan(s: Session) {
 }
 const place = (r: Rect) => ({ left: r.x, top: r.y, width: r.w, height: r.h })
 const source = (token: number, name: string) =>
-  (mac ? 'azmedia://localhost/' : 'http://azmedia.localhost/') + token + '/' + name
+  (mac && !navigator.webdriver ? 'azmedia://localhost/' : 'http://azmedia.localhost/') +
+  token +
+  '/' +
+  name
 
 function Choice({
   label,

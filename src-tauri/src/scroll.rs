@@ -1,7 +1,7 @@
 //! Session-scoped scroll capture. The webview awaits each operation, so the
 //! desktop can never build a queue of stale input or unprocessed frames.
 use crate::{
-    io,
+    hide_other_shots, io, is_shot,
     platform::{self, ScrollSource},
     stitch::{Frame, Sheet},
     Rect, Status, View,
@@ -120,6 +120,7 @@ impl Auto {
     }
 }
 pub struct Run {
+    owner: String,
     id: u64,
     token: u64,
     full: Rect,
@@ -166,7 +167,8 @@ impl Run {
         if self.paused {
             return Ok(());
         }
-        if platform::displays() != self.displays {
+        let current_displays = platform::displays();
+        if !self.displays.iter().all(|d| current_displays.contains(d)) {
             return Err("显示器布局已改变，请保存已拼接部分或重新框选".into());
         }
         let source = self.source.as_ref().ok_or("采集已结束")?;
@@ -231,7 +233,8 @@ impl Run {
         if self.paused {
             return Ok(());
         }
-        if self.displays != platform::displays() {
+        let current_displays = platform::displays();
+        if !self.displays.iter().all(|d| current_displays.contains(d)) {
             return Err("显示器布局已改变".into());
         }
         let source = self.source.as_ref().ok_or("采集已结束")?;
@@ -337,13 +340,15 @@ impl Run {
         Ok(())
     }
 }
-pub fn clear(st: &Status, w: &View) -> Result<()> {
+pub fn clear(app: &AppHandle, st: &Status) -> Result<()> {
     st.scroll_stop
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut guard = st.scroll.lock().unwrap();
     if let Some(r) = guard.as_ref() {
         if r.source.is_some() {
-            platform::reset_scroll(w, r.full)?
+            if let Some(w) = app.get_webview_window(&r.owner) {
+                platform::reset_scroll(&w, r.full)?
+            }
         }
     }
     *guard = None;
@@ -376,17 +381,21 @@ pub async fn scroll_start(
 ) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<Status>();
-        if window.label() != "shot" {
+        let label = window.label().to_owned();
+        if !is_shot(&label) {
             return Err("请从截图选区开始".into());
         }
         st.check(&window, id)?;
+        if st.recording.lock().unwrap().is_some() {
+            return Err("请先结束当前录屏".into());
+        }
         let mut guard = st.scroll.lock().unwrap();
         if guard.is_some() {
             return Err("已有进行中的长截图".into());
         }
         let (full, displays) = {
             let scenes = st.scenes.lock().unwrap();
-            let scene = scenes.get("shot").filter(|s| s.id == id).ok_or("expired")?;
+            let scene = scenes.get(&label).filter(|s| s.id == id).ok_or("expired")?;
             (scene.bounds, scene.displays.clone())
         };
         if !displays.iter().any(|d| d.intersection(area) == Some(area))
@@ -402,9 +411,11 @@ pub async fn scroll_start(
         {
             return Err("请在选区旁留出工具栏位置".into());
         }
-        if platform::displays() != displays {
+        let current_displays = platform::displays();
+        if !displays.iter().all(|d| current_displays.contains(d)) {
             return Err("显示器布局已变化，请重新截图".into());
         }
+        hide_other_shots(&app, &label);
         let init = (|| {
             let source = ScrollSource::open(&window, full, area, dock)?;
             let first = grab(&source, horizontal)?;
@@ -420,6 +431,7 @@ pub async fn scroll_start(
             }
         };
         let run = Run {
+            owner: label,
             id,
             token: st.next(),
             full,
@@ -476,7 +488,7 @@ pub async fn scroll_op(
         }
         r.op(&kind, edges.unwrap_or_default(), &st, &window)?;
         if kind == "finish" && r.source.is_none() {
-            st.remember_area(id, r.area);
+            st.remember_area(window.label(), id, r.area);
         }
         Ok(r.status())
     })
@@ -553,7 +565,7 @@ pub async fn scroll_save(
         }
         let path = io::save_path(&app, prompt);
         if prompt {
-            let _ = window.set_always_on_top(true);
+            platform::restore_level(&window);
         }
         let Some((path, replace)) = path? else {
             return Ok(String::new());

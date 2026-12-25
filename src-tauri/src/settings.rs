@@ -9,10 +9,14 @@ pub struct Settings {
     pub toggle_pins: String,
     pub folder: String,
     pub theme: String,
+    pub save_format: String,
+    pub jpeg_quality: u8,
+    pub autostart: bool,
     pub snap: bool,
     pub window_only: bool,
     pub manual_ocr: bool,
     pub history: crate::archive::Policy,
+    pub translate: crate::translate::TranslateSettings,
     pub tools: Vec<String>,
     #[serde(skip)]
     requested: [String; 4],
@@ -53,6 +57,21 @@ pub fn init(app: &AppHandle) {
     }
     if prefs.theme.is_empty() {
         prefs.theme = "system".into()
+    }
+    if !["png", "jpg", "webp"].contains(&prefs.save_format.as_str()) {
+        prefs.save_format = "png".into();
+    }
+    if !(50..=100).contains(&prefs.jpeg_quality) {
+        prefs.jpeg_quality = 90;
+    }
+    if prefs.translate.validate().is_err() {
+        prefs.translate = crate::translate::TranslateSettings::default();
+    }
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        if let Ok(enabled) = app.autolaunch().is_enabled() {
+            prefs.autostart = enabled;
+        }
     }
     for (index, entry) in prefs.keys.iter_mut().enumerate() {
         let digit = index + 1;
@@ -181,6 +200,34 @@ fn apply(app: &AppHandle, change: &str, value: String, index: usize) -> Result<S
             updated.tools = tools;
         }
         "theme" if ["dark", "light", "system"].contains(&value.as_str()) => updated.theme = value,
+        "save_format" if ["png", "jpg", "webp"].contains(&value.as_str()) => {
+            updated.save_format = value
+        }
+        "jpeg_quality" => {
+            let q: u8 = value.parse().map_err(|_| "画质数值无效")?;
+            if !(50..=100).contains(&q) {
+                return Err("JPEG 画质范围需在 50 至 100 之间".into());
+            }
+            updated.jpeg_quality = q;
+        }
+        "autostart" => {
+            use tauri_plugin_autostart::ManagerExt;
+            let want = value == "true";
+            let mgr = app.autolaunch();
+            if want {
+                mgr.enable().map_err(|e| format!("无法开启开机自启 · {e}"))?;
+            } else {
+                mgr.disable()
+                    .map_err(|e| format!("无法关闭开机自启 · {e}"))?;
+            }
+            updated.autostart = mgr.is_enabled().unwrap_or(want);
+        }
+        "translate" => {
+            let cfg: crate::translate::TranslateSettings =
+                serde_json::from_str(&value).map_err(|_| "翻译配置格式无效")?;
+            cfg.validate()?;
+            updated.translate = cfg;
+        }
         "key" if index < ACTIONS.len() => {
             let entry = if index == 3 {
                 &mut updated.toggle_pins

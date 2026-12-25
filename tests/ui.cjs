@@ -55,9 +55,46 @@ function mock({ label, scene, base }) {
       if (key === 'settings') return prefs
       if (key === 'configure') {
         if (p.change === 'theme') prefs.theme = p.value
+        if (p.change === 'save_format') prefs.save_format = p.value
+        if (p.change === 'jpeg_quality') prefs.jpeg_quality = Number(p.value)
+        if (p.change === 'autostart') prefs.autostart = p.value === 'true'
+        if (p.change === 'translate') prefs.translate = JSON.parse(p.value)
         if (p.change === 'key' && p.index === 3) prefs.toggle_pins = p.value
         else if (p.change === 'key') prefs.keys[p.index] = p.value
         return { ...prefs }
+      }
+      if (key === 'translate_texts') {
+        seen.push({ key, p })
+        const items = p.texts.map((t) =>
+          p.target === 'en' ? 'Translated: ' + t : '译文：' + t,
+        )
+        return {
+          items,
+          detected: 'en',
+          target: p.target || 'zh-Hans',
+          provider: p.provider || 'bing',
+          mode: 'blocks',
+        }
+      }
+      if (key === 'scan_codes') {
+        seen.push({ key })
+        return (
+          window.codes ?? [
+            {
+              format: 'QR Code',
+              text: 'https://screen.azi36.com/',
+              url: true,
+              x: 0.2,
+              y: 0.2,
+              w: 0.25,
+              h: 0.25,
+            },
+          ]
+        )
+      }
+      if (key === 'open_link') {
+        seen.push({ key, p })
+        return null
       }
       if (key === 'pins') return window.pinList?.() ?? { items: [], closed: 1 }
       if (key.startsWith('recording_')) return window.recMock(key, p)
@@ -633,6 +670,78 @@ async function run() {
     )
     await scrollUI.test({ page, scene, shot, drag, event, button, active, output })
     await recorderUI.test({ page, scene, shot, drag, event, button, output })
+
+    // Verify daily-driver additions: screenshot translation (in-place + bilingual),
+    // QR scanner, beautify frame export, pin rotate/flip, and settings persistence.
+    const tr = await page('shot', 1100, 720, { ...scene, id: 601 })
+    await drag(tr, 150, 95, 910, 590)
+    await tr.keyboard.press('q')
+    await tr.locator('.translate-box').first().waitFor()
+    await shot(tr, 'translate-inplace')
+    await tr.locator('[title="双语对照面板"]').click()
+    await tr.locator('.translate-panel').waitFor()
+    await shot(tr, 'translate-panel')
+    await tr.keyboard.press(' ')
+    assert.equal(await tr.locator('.translate-box').count(), 0)
+    await tr.keyboard.press(' ')
+    await tr.locator('.translate-box').first().waitFor()
+    await tr.locator('[title="复制原位译图"]').click()
+    const trImg = await event(tr, 'publish')
+    assert.equal(trImg.meta.action, 'copy')
+    assert.equal(trImg.w, 760)
+    assert.equal(trImg.h, 495)
+    await tr.close()
+
+    const qr = await page('shot', 1100, 720, { ...scene, id: 602 })
+    await drag(qr, 150, 95, 650, 495)
+    await button(qr, '识别二维码')
+    await qr.locator('.scan-box').first().waitFor()
+    await qr.getByText('https://screen.azi36.com/').waitFor()
+    await qr.getByRole('button', { name: '打开' }).click()
+    assert.equal((await event(qr, 'open_link')).p.url, 'https://screen.azi36.com/')
+    await qr.close()
+
+    const beauty = await page('shot', 1100, 720, { ...scene, id: 603 })
+    await drag(beauty, 200, 140, 600, 440)
+    await button(beauty, '截图美化')
+    await beauty.locator('.beautify-panel').waitFor()
+    await shot(beauty, 'beautify')
+    await beauty.keyboard.press('Enter')
+    const beautyOut = await event(beauty, 'publish')
+    assert.equal(beautyOut.w, 400 + 36 * 2)
+    assert.equal(beautyOut.h, 300 + 36 * 2)
+    await beauty.close()
+
+    const rot = await page('pin-604', 800, 500, {
+      ...scene,
+      id: 604,
+      pin: true,
+      restored: true,
+      manual_ocr: true,
+      bounds: { x: 0, y: 0, w: 800, h: 500 },
+      tiles: [{ bounds: { x: 0, y: 0, w: 800, h: 500 }, width: 800, height: 500 }],
+    })
+    await event(rot, 'present')
+    await rot.mouse.click(200, 200, { button: 'right' })
+    await rot.getByRole('button', { name: /旋转 90°/ }).click()
+    const resizeOpt = await event(rot, 'pin_option')
+    assert.equal(resizeOpt.p.kind, 'resize')
+    assert.equal(resizeOpt.p.rotated, true)
+    await rot.keyboard.press('Control+c')
+    const rotCopy = await event(rot, 'publish')
+    assert.equal(rotCopy.w, 500)
+    assert.equal(rotCopy.h, 800)
+    await rot.close()
+
+    const cfg = await page('main', 910, 610)
+    await button(cfg, '设置')
+    await button(cfg, 'WebP')
+    await cfg.getByRole('switch', { name: '开机自动启动' }).click()
+    await cfg.getByLabel('默认翻译引擎').selectOption('openai')
+    await cfg.getByLabel('OpenAI 模型名称').waitFor()
+    await shot(cfg, 'settings-new')
+    await cfg.close()
+    console.log('PASS translate (in-place + panel) / QR scan / beautify / pin rotate / new settings')
     if (process.env.AZ_SCREEN_BENCH === '1') {
       const rect = { x: 0, y: 0, w: 3840, h: 2160 }
       const large = await page('shot', 3840, 2160, {

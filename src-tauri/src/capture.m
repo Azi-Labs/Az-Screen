@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <CFNetwork/CFNetwork.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <unistd.h>
@@ -49,6 +50,155 @@ void az_peek(void *handle, bool active) {
         window.alphaValue=active ? 0.0 : 1.0;
     });
 }
+void az_prepare_overlay(void *handle) {
+    main_sync(^{
+        NSWindow *window=(__bridge NSWindow *)handle;
+        window.level=NSStatusWindowLevel+1;
+        window.hidesOnDeactivate=NO;
+        window.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
+    });
+}
+void az_show_overlay(void *handle, bool focus) {
+    main_sync(^{
+        NSWindow *window=(__bridge NSWindow *)handle;
+        window.level=NSStatusWindowLevel+1;
+        window.hidesOnDeactivate=NO;
+        window.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
+        if (focus) {
+            [NSApp activateIgnoringOtherApps:YES];
+            [window makeKeyAndOrderFront:nil];
+        } else {
+            [window orderFrontRegardless];
+        }
+    });
+}
+void az_activate_main(void *handle) {
+    main_sync(^{
+        NSWindow *window=(__bridge NSWindow *)handle;
+        [NSApp activateIgnoringOtherApps:YES];
+        [window makeKeyAndOrderFront:nil];
+    });
+}
+void az_restore_level(void *handle) {
+    main_sync(^{
+        NSWindow *window=(__bridge NSWindow *)handle;
+        window.level=NSStatusWindowLevel+1;
+    });
+}
+double az_display_scale(int32_t x, int32_t y) {
+    __block double scale = 1.0;
+    main_sync(^{
+        CGFloat top=CGDisplayBounds(CGMainDisplayID()).size.height;
+        NSPoint pt=NSMakePoint((CGFloat)x+0.5, top-(CGFloat)y-0.5);
+        for (NSScreen *screen in NSScreen.screens) {
+            if (NSPointInRect(pt, screen.frame)) {
+                scale=MAX(1.0, screen.backingScaleFactor);
+                return;
+            }
+        }
+        if (NSScreen.mainScreen) scale=MAX(1.0, NSScreen.mainScreen.backingScaleFactor);
+    });
+    return scale;
+}
+bool az_clipboard_write_text(const char *utf8) {
+    @autoreleasepool {
+        if (!utf8) return false;
+        NSString *str=[NSString stringWithUTF8String:utf8];
+        if (!str) return false;
+        __block BOOL ok=NO;
+        main_sync(^{
+            NSPasteboard *pb=[NSPasteboard generalPasteboard];
+            [pb clearContents];
+            ok=[pb setString:str forType:NSPasteboardTypeString];
+        });
+        return ok;
+    }
+}
+size_t az_system_proxy(char *buf, size_t cap) {
+    @autoreleasepool {
+        if (!buf || cap < 8) return 0;
+        NSDictionary *settings=CFBridgingRelease(CFNetworkCopySystemProxySettings());
+        if (!settings) return 0;
+        NSString *result=nil;
+        if ([settings[(__bridge NSString *)kCFNetworkProxiesHTTPSEnable] boolValue]) {
+            NSString *host=settings[(__bridge NSString *)kCFNetworkProxiesHTTPSProxy];
+            NSNumber *port=settings[(__bridge NSString *)kCFNetworkProxiesHTTPSPort];
+            if (host.length && port.intValue > 0)
+                result=[NSString stringWithFormat:@"http://%@:%d", host, port.intValue];
+        }
+        if (!result && [settings[(__bridge NSString *)kCFNetworkProxiesHTTPEnable] boolValue]) {
+            NSString *host=settings[(__bridge NSString *)kCFNetworkProxiesHTTPProxy];
+            NSNumber *port=settings[(__bridge NSString *)kCFNetworkProxiesHTTPPort];
+            if (host.length && port.intValue > 0)
+                result=[NSString stringWithFormat:@"http://%@:%d", host, port.intValue];
+        }
+        if (!result && [settings[(__bridge NSString *)kCFNetworkProxiesSOCKSEnable] boolValue]) {
+            NSString *host=settings[(__bridge NSString *)kCFNetworkProxiesSOCKSProxy];
+            NSNumber *port=settings[(__bridge NSString *)kCFNetworkProxiesSOCKSPort];
+            if (host.length && port.intValue > 0)
+                result=[NSString stringWithFormat:@"socks5h://%@:%d", host, port.intValue];
+        }
+        if (!result.length) return 0;
+        const char *cstr=result.UTF8String;
+        if (!cstr) return 0;
+        size_t len=strlen(cstr);
+        if (len >= cap) return 0;
+        memcpy(buf, cstr, len+1);
+        return len;
+    }
+}
+bool az_clipboard_write_image(const uint8_t *png, size_t len, size_t width, size_t height, double scale) {
+    @autoreleasepool {
+        if (!png || !len) return false;
+        NSData *pngData=[NSData dataWithBytes:png length:len];
+        NSBitmapImageRep *rep=[NSBitmapImageRep imageRepWithData:pngData];
+        double k=scale>=1.0 ? scale : 1.0;
+        if (rep && width>0 && height>0) {
+            rep.size=NSMakeSize((CGFloat)width/k, (CGFloat)height/k);
+        }
+        NSData *tiffData=rep ? [rep TIFFRepresentation] : nil;
+        __block BOOL ok=NO;
+        main_sync(^{
+            NSPasteboard *pb=[NSPasteboard generalPasteboard];
+            [pb clearContents];
+            NSMutableArray<NSPasteboardType> *types=[NSMutableArray arrayWithObject:NSPasteboardTypePNG];
+            if (tiffData) [types addObject:NSPasteboardTypeTIFF];
+            [pb declareTypes:types owner:nil];
+            ok=[pb setData:pngData forType:NSPasteboardTypePNG];
+            if (tiffData) [pb setData:tiffData forType:NSPasteboardTypeTIFF];
+        });
+        return ok;
+    }
+}
+bool az_clipboard_read_image(void *ctx, void (*emit)(void *, const uint8_t *, size_t)) {
+    @autoreleasepool {
+        __block NSData *data=nil;
+        main_sync(^{
+            NSPasteboard *pb=[NSPasteboard generalPasteboard];
+            data=[pb dataForType:NSPasteboardTypePNG];
+            if (!data.length) data=[pb dataForType:NSPasteboardTypeTIFF];
+            if (!data.length) {
+                NSArray *urls=[pb readObjectsForClasses:@[[NSURL class]]
+                    options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+                NSSet *exts=[NSSet setWithObjects:@"png",@"jpg",@"jpeg",@"webp",@"gif",@"bmp",@"tif",@"tiff",nil];
+                for (NSURL *url in urls) {
+                    if (!url.isFileURL) continue;
+                    NSString *ext=url.pathExtension.lowercaseString;
+                    if (![exts containsObject:ext]) continue;
+                    NSDictionary *attrs=[NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
+                    if ([attrs fileSize]==0 || [attrs fileSize]>64ULL*1024*1024) continue;
+                    data=[NSData dataWithContentsOfURL:url];
+                    if (data.length) break;
+                }
+            }
+        });
+        if (!data.length) return false;
+        emit(ctx, (const uint8_t *)data.bytes, (size_t)data.length);
+        return true;
+    }
+}
 Bounds az_position(void *handle, Bounds input, bool set) {
     __block Bounds result;
     main_sync(^{
@@ -56,6 +206,7 @@ Bounds az_position(void *handle, Bounds input, bool set) {
         CGFloat top=CGDisplayBounds(CGMainDisplayID()).size.height;
         if (set) {
             window.level=NSStatusWindowLevel+1;
+            window.hidesOnDeactivate=NO;
             window.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces |
                 NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
             [window setFrame:NSMakeRect(input.x,top-input.y-input.h,input.w,input.h) display:YES];
@@ -84,7 +235,7 @@ int az_grab(void *ctx, EmitBounds emitWindow, EmitFrame emitFrame) {
         __block SCShareableContent *content=nil;
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
             completionHandler:^(SCShareableContent *c,NSError *error){
-                content=c; dispatch_semaphore_signal(ready);
+                (void)error; content=c; dispatch_semaphore_signal(ready);
             }];
         if(dispatch_semaphore_wait(ready,deadline)!=0 || !content.displays.count) return 2;
         dispatch_group_t group=dispatch_group_create();
@@ -101,6 +252,7 @@ int az_grab(void *ctx, EmitBounds emitWindow, EmitFrame emitFrame) {
             if(config.width>16384 || config.height>16384 || config.width*config.height>67108864) return 3;
             dispatch_group_enter(group);
             [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef frame,NSError *error){
+                (void)error;
                 if(frame) @synchronized(images){images[@(d.displayID)]=(__bridge id)frame;}
                 dispatch_group_leave(group);
             }];
@@ -140,7 +292,8 @@ bool az_vision(void *ctx, const uint8_t *rgba, size_t width, size_t height, Emit
         CGImageRelease(image);
         VNRecognizeTextRequest *request=[VNRecognizeTextRequest new];
         request.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
-        request.recognitionLanguages=@[@"zh-Hans",@"en-US"];
+        request.automaticallyDetectsLanguage=YES;
+        request.recognitionLanguages=@[@"zh-Hans",@"zh-Hant",@"en-US",@"ja-JP",@"ko-KR"];
         request.usesLanguageCorrection=NO;
         NSError *error=nil;
         if (![handler performRequests:@[request] error:&error]) return false;
@@ -164,16 +317,19 @@ size_t az_controls(Bounds root,int32_t x,int32_t y,Bounds *items,size_t limit){
         if (!AXIsProcessTrusted()) return 0;
         NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
         pid_t pid=0;
+        CGRect rootRect=CGRectMake(root.x,root.y,root.w,root.h);
+        CGPoint ptHit=CGPointMake(x,y);
         for(NSDictionary *window in windows){
             if([window[(__bridge NSString*)kCGWindowLayer] intValue]!=0) continue;
+            pid_t owner=[window[(__bridge NSString*)kCGWindowOwnerPID] intValue];
+            if(owner<=0 || owner==getpid()) continue;
             CGRect r;
             if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge NSString*)kCGWindowBounds],&r)) continue;
-            Bounds b=bounds(r);
-            if(b.x!=root.x||b.y!=root.y||b.w!=root.w||b.h!=root.h) continue;
-            pid=[window[(__bridge NSString*)kCGWindowOwnerPID] intValue];
+            if(!CGRectContainsPoint(r,ptHit) || !CGRectIntersectsRect(r,rootRect)) continue;
+            pid=owner;
             break;
         }
-        if(pid<=0||pid==getpid())return 0;
+        if(pid<=0)return 0;
         AXUIElementRef app=AXUIElementCreateApplication(pid), el=NULL;
         AXUIElementSetMessagingTimeout(app,.12);
         AXUIElementCopyElementAtPosition(app,x,y,&el); CFRelease(app);
@@ -240,8 +396,11 @@ size_t az_controls(Bounds root,int32_t x,int32_t y,Bounds *items,size_t limit){
                 }
             }
             @synchronized(self.sound){
-                if(self.sound.length<48000*4*2)[self.sound appendData:pcm];
-                else self.stopped=YES;
+                const NSUInteger cap=48000*4*2;
+                [self.sound appendData:pcm];
+                if(self.sound.length>cap){
+                    [self.sound replaceBytesInRange:NSMakeRange(0, self.sound.length-cap) withBytes:NULL length:0];
+                }
             }
         }
         if(block)CFRelease(block);
@@ -284,7 +443,7 @@ static void stop_scroll(AZScroll *obj) {
     obj.stopped = YES;
     SCStream *stream = obj.stream;
     obj.stream = nil;
-    [stream stopCaptureWithCompletionHandler:^(NSError *error){}];
+    [stream stopCaptureWithCompletionHandler:^(NSError *error){(void)error;}];
 }
 // SCStream normally omits all Az-Screen windows. During a recording,
 // include exactly the transparent drawing and camera surface.
@@ -313,7 +472,7 @@ void *az_stream_start(Bounds area, uint32_t fps, bool cursor, bool systemAudio) 
         __block SCShareableContent *content = nil;
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
             completionHandler:^(SCShareableContent *c,NSError *error) {
-                content=c; dispatch_semaphore_signal(loaded);
+                (void)error; content=c; dispatch_semaphore_signal(loaded);
             }];
         if (dispatch_semaphore_wait(loaded,deadline)) return NULL;
         CGRect region = CGRectMake(area.x,area.y,area.w,area.h);

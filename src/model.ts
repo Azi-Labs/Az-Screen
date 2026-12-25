@@ -47,6 +47,56 @@ export type PinModel = {
   normal: number
   compact: boolean
   zoom: number
+  turn?: number
+  flipX?: boolean
+  flipY?: boolean
+}
+export type Beautify = {
+  enabled: boolean
+  padding: number
+  radius: number
+  shadow: number
+  bg: string
+}
+export const beautifyPresets: { id: string; label: string; css: string; stops: [string, string] | null }[] = [
+  { id: 'sky', label: '晴空', css: 'linear-gradient(135deg, #6384ff, #8fc5ff)', stops: ['#6384ff', '#8fc5ff'] },
+  { id: 'sunset', label: '晚霞', css: 'linear-gradient(135deg, #ff7c6e, #ffd07a)', stops: ['#ff7c6e', '#ffd07a'] },
+  { id: 'mint', label: '薄荷', css: 'linear-gradient(135deg, #2ec59e, #7ee8cf)', stops: ['#2ec59e', '#7ee8cf'] },
+  { id: 'violet', label: '暮紫', css: 'linear-gradient(135deg, #6c5ce7, #d084ff)', stops: ['#6c5ce7', '#d084ff'] },
+  { id: 'slate', label: '深岩', css: 'linear-gradient(135deg, #1b2438, #334366)', stops: ['#1b2438', '#334366'] },
+  { id: 'paper', label: '素纸', css: 'linear-gradient(135deg, #f3f5fa, #e3e8f4)', stops: ['#f3f5fa', '#e3e8f4'] },
+  { id: 'midnight', label: '极夜', css: 'linear-gradient(135deg, #0d1323, #1d2d50)', stops: ['#0d1323', '#1d2d50'] },
+  { id: 'transparent', label: '透明底', css: 'repeating-conic-gradient(#d8e0ef 0 25%, #fff 0 50%) 50% / 12px 12px', stops: null },
+]
+export const beautifyDefaults: Beautify = {
+  enabled: false,
+  padding: 36,
+  radius: 14,
+  shadow: 24,
+  bg: 'sky',
+}
+export type TranslateProvider = 'bing' | 'google' | 'openai' | 'deepl'
+export type TranslateSettings = {
+  provider: TranslateProvider
+  target: string
+  fallback: string
+  openai_url: string
+  openai_key: string
+  openai_model: string
+  openai_vision: boolean
+  deepl_key: string
+  deepl_url: string
+}
+export const translateDefaults: TranslateSettings = {
+  provider: 'bing',
+  target: 'zh-Hans',
+  fallback: 'en',
+  openai_url: 'https://api.openai.com/v1',
+  openai_key: '',
+  openai_model: 'gpt-4o-mini',
+  openai_vision: false,
+  deepl_key: '',
+  deepl_url: '',
 }
 export type PinState = Omit<PinModel, 'history'> & {
   objects: Mark[]
@@ -81,10 +131,14 @@ export type Settings = {
   toggle_pins?: string
   folder: string
   theme: string
+  save_format?: 'png' | 'jpg' | 'webp'
+  jpeg_quality?: number
+  autostart?: boolean
   snap: boolean
   window_only?: boolean
   manual_ocr?: boolean
   history?: { limit: number; mb: number }
+  translate?: TranslateSettings
   notices: string[]
   tools?: Tool[]
 }
@@ -274,6 +328,36 @@ export function hit(m: Mark, p: Point, tolerance = 5) {
       ) <= pad
     )
   return true
+}
+export function orientedSize(w: number, h: number, turn = 0) {
+  return ((turn % 4) + 4) % 4 % 2 === 1 ? { w: h, h: w } : { w, h }
+}
+// Map normalized [0..1] display coordinates back to original document [0..1]
+// coordinates under clockwise 90° turns and optional flips.
+export function inverseTransformUnit(u: number, v: number, turn = 0, flipX = false, flipY = false) {
+  let x = flipX ? 1 - u : u
+  let y = flipY ? 1 - v : v
+  const t = ((turn % 4) + 4) % 4
+  if (t === 1) return { u: y, v: 1 - x }
+  if (t === 2) return { u: 1 - x, v: 1 - y }
+  if (t === 3) return { u: 1 - y, v: x }
+  return { u: x, v: y }
+}
+export function transformUnit(u: number, v: number, turn = 0, flipX = false, flipY = false) {
+  const t = ((turn % 4) + 4) % 4
+  let x = u,
+    y = v
+  if (t === 1) {
+    x = 1 - v
+    y = u
+  } else if (t === 2) {
+    x = 1 - u
+    y = 1 - v
+  } else if (t === 3) {
+    x = v
+    y = 1 - u
+  }
+  return { u: flipX ? 1 - x : x, v: flipY ? 1 - y : y }
 }
 export function placement(r: Rect, width: number, height: number, vw: number, vh: number) {
   const left = clamp(r.x + r.w - width, 6, Math.max(6, vw - width - 6))

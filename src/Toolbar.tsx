@@ -32,9 +32,15 @@ import {
   PencilLine,
   EyeOff,
   Ellipsis,
+  FlipHorizontal2,
+  FlipVertical2,
+  Languages,
+  QrCode,
+  RotateCw,
+  Sparkles,
 } from 'lucide-react'
 import { command } from './bridge'
-import { clamp, contains, placement, type Tool } from './model'
+import { beautifyDefaults, beautifyPresets, clamp, contains, placement, type Tool } from './model'
 import { bindings, colors, Session } from './session'
 const tools = {
   select: [MousePointer2, '选择 / 移动'],
@@ -84,7 +90,7 @@ export function Toolbar({ s }: { s: Session }) {
     v = viewport(s)
   // Fit the current monitor, even when the WebView spans several screens.
   // Keep output actions together and move overflow tools into the chevron.
-  const fixed = s.pin ? 8 : s.long ? 9 : 11
+  const fixed = s.pin ? 10 : s.long ? 11 : 15
   const dense = v.w < (fixed + s.favorites.length) * 33 + 55
   const limit = dense ? Math.max(0, Math.floor((v.w - 38) / 27) - fixed) : s.favorites.length
   const favorites: Tool[] = ['select', ...s.favorites.slice(0, limit)]
@@ -177,6 +183,22 @@ export function Toolbar({ s }: { s: Session }) {
         <button title="识别文字  O" onClick={() => s.toggleRead()}>
           <ScanText />
         </button>
+        <button title="截屏翻译  Q" aria-label="截屏翻译" onClick={() => s.toggleTranslate()}>
+          <Languages />
+        </button>
+        <button title="识别二维码与条码" aria-label="识别二维码" onClick={() => s.toggleScan()}>
+          <QrCode />
+        </button>
+        {!s.pin && !s.long && (
+          <button
+            title="美化（圆角、阴影与背景）"
+            aria-label="截图美化"
+            aria-pressed={s.beautify.enabled || s.beautifyOpen}
+            onClick={() => s.toggleBeautifyPanel()}
+          >
+            <Sparkles />
+          </button>
+        )}
         {!s.pin && (
           <button title={'贴到桌面  ' + command + '+T'} onClick={() => s.publish('pin')}>
             <Pin />
@@ -207,6 +229,75 @@ export function Toolbar({ s }: { s: Session }) {
             <ToolButton key={t} s={s} tool={t} />
           ))}
           <span>按住 Shift 约束方向</span>
+        </div>
+      )}
+      {!s.pin && !s.long && s.beautifyOpen && (
+        <div className="beautify-panel" aria-label="截图美化设置">
+          <div className="beautify-head">
+            <label>
+              <input
+                type="checkbox"
+                checked={s.beautify.enabled}
+                onChange={(e) => s.patchBeautify({ enabled: e.target.checked })}
+              />
+              启用美化导出
+            </label>
+            <button
+              type="button"
+              onClick={() => s.patchBeautify({ ...beautifyDefaults, enabled: s.beautify.enabled })}
+            >
+              重置
+            </button>
+          </div>
+          <div className="beautify-swatches">
+            {beautifyPresets.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                title={p.label}
+                aria-label={p.label}
+                aria-pressed={s.beautify.bg === p.id}
+                style={{ background: p.css }}
+                onClick={() => s.patchBeautify({ bg: p.id, enabled: true })}
+              />
+            ))}
+          </div>
+          <label>
+            边距
+            <input
+              type="range"
+              aria-label="美化边距"
+              min={0}
+              max={96}
+              value={s.beautify.padding}
+              onChange={(e) => s.patchBeautify({ padding: +e.target.value, enabled: true })}
+            />
+            <span>{s.beautify.padding}</span>
+          </label>
+          <label>
+            圆角
+            <input
+              type="range"
+              aria-label="美化圆角"
+              min={0}
+              max={32}
+              value={s.beautify.radius}
+              onChange={(e) => s.patchBeautify({ radius: +e.target.value, enabled: true })}
+            />
+            <span>{s.beautify.radius}</span>
+          </label>
+          <label>
+            阴影
+            <input
+              type="range"
+              aria-label="美化阴影"
+              min={0}
+              max={40}
+              value={s.beautify.shadow}
+              onChange={(e) => s.patchBeautify({ shadow: +e.target.value, enabled: true })}
+            />
+            <span>{s.beautify.shadow}</span>
+          </label>
         </div>
       )}
       {kind !== 'select' && (
@@ -249,12 +340,20 @@ export function Toolbar({ s }: { s: Session }) {
 }
 export function PinControls({ s }: { s: Session }) {
   const menu = s.menu
+  const menuRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = menuRef.current
+    if (!el || !menu) return
+    el.style.top = clamp(menu.y, 2, Math.max(2, innerHeight - el.offsetHeight - 2)) + 'px'
+    el.style.left = clamp(menu.x, 2, Math.max(2, innerWidth - el.offsetWidth - 2)) + 'px'
+  }, [menu])
   if (menu)
     return (
       <div
+        ref={menuRef}
         className="pin-menu"
         style={{
-          top: clamp(menu.y, 2, Math.max(2, innerHeight - 289)),
+          top: clamp(menu.y, 2, Math.max(2, innerHeight - 380)),
           left: clamp(menu.x, 2, Math.max(2, innerWidth - 178)),
         }}
       >
@@ -267,6 +366,26 @@ export function PinControls({ s }: { s: Session }) {
           <ScanText />
           选取文字<small>O</small>
         </button>
+        <button onClick={() => s.toggleTranslate()}>
+          <Languages />
+          翻译文字<small>Q</small>
+        </button>
+        <button onClick={() => s.toggleScan()}>
+          <QrCode />
+          识别二维码
+        </button>
+        <div className="pin-menu-row" aria-label="方向变换">
+          <button title={'旋转 90°  ' + command + '+R'} onClick={() => s.rotatePin()}>
+            <RotateCw size={15} />
+            旋转 90°
+          </button>
+          <button title="水平翻转" aria-label="水平翻转" onClick={() => s.flipPin('x')}>
+            <FlipHorizontal2 size={15} />
+          </button>
+          <button title="垂直翻转" aria-label="垂直翻转" onClick={() => s.flipPin('y')}>
+            <FlipVertical2 size={15} />
+          </button>
+        </div>
         <button onClick={() => s.publish('copy')}>
           <Copy />
           复制<small>{command}+C</small>

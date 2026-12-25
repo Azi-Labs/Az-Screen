@@ -28,9 +28,21 @@ import {
   Power,
   AlertCircle,
   Check,
+  FileImage,
+  Languages,
+  Rocket,
 } from 'lucide-react'
 import { command, describe, mac, managePin, useEvent, win } from './bridge'
-import { toolNames, defaultTools, type Tool, type Settings } from './model'
+import {
+  toolNames,
+  defaultTools,
+  translateDefaults,
+  type Tool,
+  type Settings,
+  type TranslateSettings,
+  type TranslateProvider,
+} from './model'
+import { TRANSLATE_LANGS, TRANSLATE_PROVIDERS } from './translate'
 import brand from '../src-tauri/icons/64x64.png'
 import art from './assets/viewfinder.svg'
 import { Recovery } from './Recorder'
@@ -49,17 +61,174 @@ const pages = ['工作台', '贴图', '历史', '设置']
 const titles = ['截图', '剪贴板贴图', '恢复贴图', '隐藏或显示贴图']
 const hints = [
   ['拖动', '框选区域，单击选中控件或窗口'],
-  ['G / L / O', '录屏 / 长截图 / 识别文字'],
+  ['G / L / O / Q', '录屏 / 长截图 / 识字 / 截屏翻译'],
   [command + ' + T', '将当前选区贴到桌面'],
   ['滚轮', '缩放贴图，按住 ' + command + ' 调透明度'],
 ]
+function keyLabel(k: string) {
+  if (!mac) return k === 'Super' ? 'Win' : k
+  if (k === 'Super') return '⌘'
+  if (k === 'Ctrl') return '⌃'
+  if (k === 'Alt') return '⌥'
+  if (k === 'Shift') return '⇧'
+  return k
+}
 function Keys({ value }: { value: string }) {
   return (
     <span className="keys">
       {value
-        ? value.split('+').map((k) => <kbd key={k}>{k === 'Super' ? (mac ? '⌘' : 'Win') : k}</kbd>)
+        ? value.split('+').map((k) => <kbd key={k}>{keyLabel(k)}</kbd>)
         : '未设置'}
     </span>
+  )
+}
+function TranslateConfig({
+  value,
+  save,
+}: {
+  value: TranslateSettings
+  save: (next: TranslateSettings) => void
+}) {
+  const [draft, setDraft] = useState<TranslateSettings>(value)
+  useEffect(() => setDraft(value), [value])
+  const update = (patch: Partial<TranslateSettings>, commitNow = false) => {
+    const next = { ...draft, ...patch }
+    setDraft(next)
+    if (commitNow) save(next)
+  }
+  return (
+    <>
+      <div className="sub">
+        <h2>
+          <Languages />
+          截屏翻译
+        </h2>
+        <span>截图或贴图时按 Q 触发原位替换与双语对照</span>
+      </div>
+      <section className="panel">
+        <div className="row">
+          <b>默认引擎</b>
+          <span>{TRANSLATE_PROVIDERS.find((p) => p.id === draft.provider)?.hint}</span>
+          <select
+            className="push"
+            aria-label="默认翻译引擎"
+            value={draft.provider}
+            onChange={(e) => update({ provider: e.target.value as TranslateProvider }, true)}
+          >
+            {TRANSLATE_PROVIDERS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="row">
+          <b>目标语言</b>
+          <span>原文已是目标语言时，自动切换为备用语言</span>
+          <div className="tr-langs push">
+            <select
+              aria-label="首选目标语言"
+              value={draft.target}
+              onChange={(e) => update({ target: e.target.value }, true)}
+            >
+              {TRANSLATE_LANGS.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {l.label}
+                </option>
+              ))}
+            </select>
+            <span>备用</span>
+            <select
+              aria-label="备用目标语言"
+              value={draft.fallback}
+              onChange={(e) => update({ fallback: e.target.value }, true)}
+            >
+              {TRANSLATE_LANGS.map((l) => (
+                <option key={l.code} value={l.code}>
+                  {l.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        {draft.provider === 'openai' && (
+          <>
+            <div className="row">
+              <b>接口地址</b>
+              <input
+                className="tr-input push"
+                aria-label="OpenAI 兼容接口地址"
+                placeholder="https://api.openai.com/v1 或 http://localhost:11434/v1"
+                value={draft.openai_url}
+                onChange={(e) => update({ openai_url: e.target.value })}
+                onBlur={() => save(draft)}
+              />
+            </div>
+            <div className="row">
+              <b>API Key</b>
+              <input
+                className="tr-input push"
+                type="password"
+                aria-label="OpenAI API Key"
+                placeholder="本地 Ollama 可留空"
+                value={draft.openai_key}
+                onChange={(e) => update({ openai_key: e.target.value })}
+                onBlur={() => save(draft)}
+              />
+            </div>
+            <div className="row">
+              <b>模型名称</b>
+              <input
+                className="tr-input push"
+                aria-label="OpenAI 模型名称"
+                placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-flash"
+                value={draft.openai_model}
+                onChange={(e) => update({ openai_model: e.target.value })}
+                onBlur={() => save(draft)}
+              />
+            </div>
+            <div className="row">
+              <b>多模态视觉直译</b>
+              <span>直接发送截图给视觉模型（适合复杂排版/公式；关闭时走 OCR 原位替换）</span>
+              <button
+                role="switch"
+                aria-label="多模态视觉直译"
+                aria-checked={draft.openai_vision}
+                className="switch push"
+                onClick={() => update({ openai_vision: !draft.openai_vision }, true)}
+              />
+            </div>
+          </>
+        )}
+        {draft.provider === 'deepl' && (
+          <>
+            <div className="row">
+              <b>DeepL API Key</b>
+              <input
+                className="tr-input push"
+                type="password"
+                aria-label="DeepL API Key"
+                placeholder="自动识别 :fx 免费版与付费版"
+                value={draft.deepl_key}
+                onChange={(e) => update({ deepl_key: e.target.value })}
+                onBlur={() => save(draft)}
+              />
+            </div>
+            <div className="row">
+              <b>自定义接口（可选）</b>
+              <input
+                className="tr-input push"
+                aria-label="DeepL 自定义接口"
+                placeholder="留空则使用官方地址"
+                value={draft.deepl_url}
+                onChange={(e) => update({ deepl_url: e.target.value })}
+                onBlur={() => save(draft)}
+              />
+            </div>
+          </>
+        )}
+      </section>
+    </>
   )
 }
 export function Home() {
@@ -403,6 +572,50 @@ export function Home() {
                 </button>
               </div>
               <div className="row">
+                <FileImage />
+                <b>默认保存格式</b>
+                <span>另存为仍可随时切换扩展名</span>
+                <div className="segments push">
+                  {(['png', 'jpg', 'webp'] as const).map((fmt) => (
+                    <button
+                      key={fmt}
+                      aria-pressed={(prefs.save_format || 'png') === fmt}
+                      onClick={() => change('save_format', fmt)}
+                    >
+                      {fmt === 'webp' ? 'WebP' : fmt.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {(prefs.save_format || 'png') === 'jpg' && (
+                <div className="row">
+                  <b>JPEG 画质</b>
+                  <span>{prefs.jpeg_quality ?? 90}%</span>
+                  <input
+                    className="push"
+                    type="range"
+                    aria-label="JPEG 画质"
+                    min={50}
+                    max={100}
+                    step={5}
+                    value={prefs.jpeg_quality ?? 90}
+                    onChange={(e) => change('jpeg_quality', e.target.value)}
+                  />
+                </div>
+              )}
+              <div className="row">
+                <Rocket />
+                <b>开机自动启动</b>
+                <span>登录后静默常驻菜单栏 / 系统托盘</span>
+                <button
+                  role="switch"
+                  aria-label="开机自动启动"
+                  aria-checked={!!prefs.autostart}
+                  className="switch push"
+                  onClick={() => change('autostart', String(!prefs.autostart))}
+                />
+              </div>
+              <div className="row">
                 <Sun />
                 <b>外观</b>
                 <div className="segments push">
@@ -419,6 +632,10 @@ export function Home() {
                 </div>
               </div>
             </section>
+            <TranslateConfig
+              value={{ ...translateDefaults, ...(prefs.translate ?? {}) }}
+              save={(next) => change('translate', JSON.stringify(next))}
+            />
             <StorageSettings prefs={prefs} change={change} tip={tip} />
             <div className="sub">
               <h2>常用标注工具</h2>

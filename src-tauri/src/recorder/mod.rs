@@ -10,7 +10,7 @@ mod space;
 pub mod stage;
 #[cfg(all(test, windows, feature = "smoke"))]
 mod stage_test;
-use crate::{platform, Rect, Status, View};
+use crate::{hide_other_shots, is_shot, platform, Rect, Status, View};
 use encode::{Edit, CHANNELS, PREVIEW, VIDEO};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -274,7 +274,8 @@ fn capture(dir: &Path, area: Rect, displays: &[Rect], board: &Arc<Board>) -> Res
     }
     let source = platform::RecordSource::new(area, opts.fps, opts.cursor, opts.audio[0])?;
     record_frames(dir, source, audio, board, || {
-        platform::displays() == displays
+        let current = platform::displays();
+        displays.iter().all(|d| current.contains(d))
     })
 }
 trait FrameStream {
@@ -538,8 +539,12 @@ pub async fn recording_begin(
 ) -> Result<Info> {
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<Status>();
-        if window.label() != "shot" {
+        let label = window.label().to_owned();
+        if !is_shot(&label) {
             return Err("请先框选录屏区域".into());
+        }
+        if st.scroll.lock().unwrap().is_some() {
+            return Err("请先结束当前长截图".into());
         }
         let mut slot = st.recording.lock().unwrap();
         if slot.is_some() {
@@ -552,9 +557,10 @@ pub async fn recording_begin(
         }
         let (full, displays) = {
             let scenes = st.scenes.lock().unwrap();
-            let s = scenes.get("shot").filter(|s| s.id == id).ok_or("expired")?;
+            let s = scenes.get(&label).filter(|s| s.id == id).ok_or("expired")?;
             (s.bounds, s.displays.clone())
         };
+        let current_displays = platform::displays();
         if area.w < 32
             || area.h < 32
             || !displays
@@ -563,10 +569,11 @@ pub async fn recording_begin(
             || dock.w < 100
             || dock.h < 32
             || dock.h > 400
-            || platform::displays() != displays
+            || !displays.iter().all(|d| current_displays.contains(d))
         {
             return Err("请在同一显示器内框选至少 32 × 32 的区域".into());
         }
+        hide_other_shots(&app, &label);
         let lenses = lenses.unwrap_or_default();
         let ids: Vec<_> = lenses.iter().map(|l| l.device).collect();
         let mut stage = stage::Stage::new(id, lenses)?;
@@ -608,10 +615,10 @@ pub async fn recording_begin(
             app.state::<Status>().cameras.lock().unwrap().release(id);
         });
         let info = board.snapshot();
-        st.remember_area(id, area);
+        st.remember_area(&label, id, area);
         crate::sync_record_menu(window.app_handle(), info.phase);
         *slot = Some(Run {
-            owner: "shot".into(),
+            owner: label,
             token,
             dir,
             panel: Some((area, full)),
@@ -811,13 +818,13 @@ pub async fn recording_export(
         };
         let result = (|| {
             let folder = PathBuf::from(&st.prefs.lock().unwrap().folder);
-            let top = window.label() == "shot" && mode == "save";
+            let top = is_shot(window.label()) && mode == "save";
             if top {
                 let _ = window.set_always_on_top(false);
             }
             let path = output_path(&folder, &edit.format, &mode);
             if top {
-                let _ = window.set_always_on_top(true);
+                platform::restore_level(&window);
             }
             let Some((path, replace)) = path? else {
                 return Ok(serde_json::Value::Null);

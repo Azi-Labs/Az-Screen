@@ -66,7 +66,7 @@ impl Cameras {
 pub async fn recording_devices(app: AppHandle, window: View, id: u64) -> Result<Vec<String>> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Status>();
-        if window.label() != "shot" || state.recording.lock().unwrap().is_some() {
+        if !crate::is_shot(window.label()) || state.recording.lock().unwrap().is_some() {
             return Err("expired".into());
         }
         state.check(&window, id)?;
@@ -101,7 +101,7 @@ pub async fn recording_camera(
 ) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Status>();
-        if window.label() != "shot" || state.recording.lock().unwrap().is_some() {
+        if !crate::is_shot(window.label()) || state.recording.lock().unwrap().is_some() {
             return Err("expired".into());
         }
         let mut set = state.cameras.lock().unwrap();
@@ -122,7 +122,7 @@ pub async fn recording_lens(
     id: u64,
     index: usize,
 ) -> Result<Response> {
-    let scene = if window.label() == "shot" {
+    let scene = if crate::is_shot(window.label()) {
         state.check(&window, id)?;
         id
     } else {

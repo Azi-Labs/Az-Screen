@@ -23,7 +23,7 @@ pub struct Line {
     pub confidence: Option<f32>,
 }
 type Answer = Result<Vec<Line>, String>;
-const TIMEOUT: Duration = Duration::from_secs(18);
+const TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(120);
 const MAX: usize = 96 * 1024 * 1024;
 const FAILED: &str = "识字进程意外退出，请重试";

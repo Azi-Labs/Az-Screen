@@ -6,4 +6,5 @@
 <key>NSCameraUseContinuityCameraDeviceType</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>开启麦克风录音后，为录屏保存讲解声音。</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>LSUIElement</key><true/>
 </dict></plist>
