@@ -16,6 +16,20 @@
   scheme.addEventListener('change', update);
   update();
 
+  // 先给首屏的截图演示留出绘制时间。接近开发进度时再加载 3D 模型，
+  // 脚本或 WebGL 不可用时保留应用图标。
+  const face = document.querySelector('.prod-face[data-model]');
+  if (face && 'IntersectionObserver' in window) {
+    const nearby = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      nearby.disconnect();
+      const script = document.createElement('script');
+      script.src = face.dataset.model;
+      document.head.append(script);
+    }, { rootMargin: '240px 0px' });
+    nearby.observe(face);
+  }
+
   // 无脚本时四组速查均可读。窄屏改用横排标签，保留相应的方向键操作。
   const group = document.querySelector('.topics');
   const tabs = [...group.querySelectorAll('button')];
