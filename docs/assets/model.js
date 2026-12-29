@@ -1,11 +1,150 @@
 /* Az-Screen 独立展台，几何与光照来自 Azi-Labs/Azi36 的 assets/models.js。 */
 (() => {
-  const face=document.querySelector('.prod-face');
-  if(!face)return;
+  // 首次编译着色器可能耗时数百毫秒。由 Worker 接手画布，主线程只发送姿态。
+  if (typeof document === 'undefined') {
+    self.onmessage = ({data:canvas}) => {
+      const render = createRenderer(canvas);
+      if (!render) { self.postMessage('unavailable'); return; }
+      canvas.addEventListener('webglcontextlost', () => self.postMessage('unavailable'));
+      self.onmessage = ({data:pose}) => {
+        render(pose);
+        self.postMessage('painted');
+      };
+      self.postMessage('ready');
+    };
+    return;
+  }
+
+  const face = document.querySelector('.prod-face');
+  if (!face) return;
+  const icon = face.querySelector('img');
   const buffer = document.createElement('canvas');
+  const coarse = matchMedia('(pointer:coarse)').matches;
+  buffer.width = buffer.height = coarse ? Math.min(512, Math.ceil(face.offsetWidth * devicePixelRatio)) : 512;
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const controls = new AbortController();
+  const {signal} = controls;
+  const {PI} = Math;
+  const orbit = { angle:0, pitch:0, drag:null, turn:0, lift:0 };
+  let active=false, frame=0, last=0, start, hot=0;
+  let worker, render, busy=false, dirty=false;
+  const visible = new IntersectionObserver(([entry]) => {
+    active = entry.isIntersecting;
+    request();
+  });
+
+  function fallback() {
+    visible.disconnect();
+    controls.abort();
+    cancelAnimationFrame(frame);
+    worker?.terminate();
+    face.classList.remove('interactive','grabbing');
+    for (const attr of ['role','tabindex','aria-label']) face.removeAttribute(attr);
+    icon.hidden = false;
+    buffer.remove();
+  }
+
+  function ready() {
+    face.append(buffer);
+    visible.observe(face);
+    document.addEventListener('visibilitychange',request,{signal});
+    reduced.addEventListener('change',request,{signal});
+    face.classList.add('interactive');
+    face.tabIndex = 0;
+    face.setAttribute('role','group');
+    face.setAttribute('aria-label','Az-Screen 三维模型，可拖动或用方向键旋转，回车复位');
+    face.addEventListener('pointerdown', e => {
+      if (!e.isPrimary || e.button !== 0) return;
+      face.setPointerCapture(e.pointerId);
+      orbit.drag = { x:e.clientX, y:e.clientY, turn:orbit.angle, lift:orbit.pitch };
+      face.classList.add('grabbing');
+    }, {signal});
+    const limit = p => Math.min(.88, Math.max(-1.08, p));
+    face.addEventListener('pointermove', e => {
+      if (!orbit.drag || !face.hasPointerCapture(e.pointerId)) return;
+      const ratio = 4.5 / face.offsetWidth;
+      orbit.angle = orbit.drag.turn - (e.clientX - orbit.drag.x) * ratio;
+      orbit.pitch = limit(orbit.drag.lift + (e.clientY - orbit.drag.y) * ratio * .55);
+      request();
+    }, {signal});
+    face.addEventListener('lostpointercapture', () => {
+      orbit.drag = null;
+      face.classList.remove('grabbing');
+    }, {signal});
+    face.addEventListener('keydown', e => {
+      if (e.key === 'ArrowLeft') orbit.angle += PI/8;
+      else if (e.key === 'ArrowRight') orbit.angle -= PI/8;
+      else if (e.key === 'ArrowUp') orbit.pitch = limit(orbit.pitch - .2);
+      else if (e.key === 'ArrowDown') orbit.pitch = limit(orbit.pitch + .2);
+      else if (e.key === 'Enter' || e.key === 'Home') orbit.pitch = orbit.angle = 0;
+      else return;
+      e.preventDefault();
+      request();
+    }, {signal});
+  }
+
+  function request() {
+    if (busy) { dirty=true; return; }
+    if (!frame && active && !document.hidden) frame=requestAnimationFrame(draw);
+  }
+
+  function draw(now) {
+    frame=0;
+    if (!active || document.hidden) return;
+    const dt=Math.min(.1,(now-last)*.001);
+    if (!reduced.matches && dt<.032) { request(); return; }
+    last=now;
+    start ??= now;
+    const t=reduced.matches ? 0 : (now-start)*.001;
+    const target=Number(!reduced.matches && face.matches(':hover,:focus-within'));
+    const blend=1-Math.exp(-dt*10);
+    hot+=(target-hot)*blend;
+    const weight=reduced.matches || orbit.drag ? 1 : blend;
+    orbit.turn+=(orbit.angle-orbit.turn)*weight;
+    orbit.lift+=(orbit.pitch-orbit.lift)*weight;
+    const pose={t,hot,turn:orbit.turn,lift:orbit.lift};
+    if (worker) {
+      busy=true;
+      worker.postMessage(pose);
+    } else {
+      render(pose);
+      painted();
+    }
+  }
+
+  function painted() {
+    if (!icon.hidden) icon.hidden=true;
+    busy=false;
+    if (dirty || !reduced.matches) request();
+    dirty=false;
+  }
+
+  if (window.Worker && buffer.transferControlToOffscreen) {
+    try {
+      worker = new Worker(document.currentScript.src);
+      worker.onerror = fallback;
+      worker.onmessage = ({data}) => {
+        if (data === 'ready') ready();
+        else if (data === 'painted') painted();
+        else fallback();
+      };
+      const canvas = buffer.transferControlToOffscreen();
+      worker.postMessage(canvas,[canvas]);
+    } catch { fallback(); }
+  } else if (!coarse) {
+    // 旧桌面浏览器仍可直接渲染；旧触屏浏览器保留应用图标。
+    render=createRenderer(buffer);
+    if (render) {
+      buffer.addEventListener('webglcontextlost', fallback, {once:true});
+      ready();
+    }
+  }
+})();
+
+function createRenderer(buffer) {
   const gl = buffer.getContext('webgl2',{alpha:true,antialias:true,powerPreference:'low-power'});
   if(!gl)return;
-  const size=buffer.width=buffer.height=512;
+  const size=buffer.width;
   const program = gl.createProgram();
   function attach(type,source) {
     const shader=gl.createShader(type);
@@ -193,9 +332,7 @@
     return [.31,.25,.12,1.80];
   }
   const camera=screen();
-  face.append(buffer);
-  const item={face,hot:0,count:indices.length};
-  bindOrbit(item);
+  const count=indices.length;
   function upload(target,array) {
     gl.bindBuffer(target,gl.createBuffer());
     gl.bufferData(target,array,gl.STATIC_DRAW);
@@ -209,84 +346,12 @@
     offset+=n*4;
   });
   vertices.length=indices.length=0;
-  const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-  let frame=0, last=0;
-
-  function bindOrbit(item) {
-    const { face } = item;
-    const orbit = item.orbit = { angle:0, pitch:0, drag:null, turn:0, lift:0 };
-    face.classList.add('interactive');
-    face.tabIndex = 0;
-    face.setAttribute('role','group');
-    face.setAttribute('aria-label','Az-Screen 三维模型，可拖动或用方向键旋转，回车复位');
-    face.addEventListener('pointerdown', e => {
-      if (!e.isPrimary || e.button !== 0) return;
-      face.setPointerCapture(e.pointerId);
-      orbit.drag = { x:e.clientX, y:e.clientY, turn:orbit.angle, lift:orbit.pitch };
-      face.classList.add('grabbing');
-    });
-    const limit = p => Math.min(.88, Math.max(-1.08, p));
-    face.addEventListener('pointermove', e => {
-      if (!orbit.drag || !face.hasPointerCapture(e.pointerId)) return;
-      const ratio = 4.5 / face.offsetWidth;
-      orbit.angle = orbit.drag.turn - (e.clientX - orbit.drag.x) * ratio;
-      orbit.pitch = limit(orbit.drag.lift + (e.clientY - orbit.drag.y) * ratio * .55);
-      request();
-    });
-    face.addEventListener('lostpointercapture', () => {
-      orbit.drag = null;
-      face.classList.remove('grabbing');
-    });
-    face.addEventListener('keydown', e => {
-      if (e.key === 'ArrowLeft') orbit.angle += PI/8;
-      else if (e.key === 'ArrowRight') orbit.angle -= PI/8;
-      else if (e.key === 'ArrowUp') orbit.pitch = limit(orbit.pitch - .2);
-      else if (e.key === 'ArrowDown') orbit.pitch = limit(orbit.pitch + .2);
-      else if (e.key === 'Enter' || e.key === 'Home') orbit.pitch = orbit.angle = 0;
-      else return;
-      e.preventDefault();
-      request();
-    });
-  }
-  function request() {
-    if(!frame && item.active && !document.hidden && !gl.isContextLost()) frame=requestAnimationFrame(draw);
-  }
-  function draw(now){
-    frame=0;
-    if(!item.active||document.hidden)return;
-    const dt=Math.min(.1,(now-last)*.001);
-    if(!reduced.matches && dt<.032){request();return;}
-    last=now;
-    const [azimuth,pitch,roll,scale]=camera;
-    item.start ??= now;
-    const t=reduced.matches ? 0 : (now-item.start)*.001;
-    const target=Number(!reduced.matches && face.matches(':hover,:focus-within'));
-    const blend = 1-Math.exp(-dt*10);
-    item.hot += (target-item.hot)*blend;
-    const orbit=item.orbit;
-    if (orbit) {
-      const weight = reduced.matches || orbit.drag ? 1 : blend;
-      orbit.turn += (orbit.angle-orbit.turn)*weight;
-      orbit.lift += (orbit.pitch-orbit.lift)*weight;
-    }
+  const [azimuth,pitch,roll,scale]=camera;
+  return ({t,hot,turn,lift}) => {
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
-    gl.uniform4f(view,azimuth+(orbit?.turn || 0)+.13*sin(t*.75),
-      pitch+(orbit?.lift || 0)+.045*sin(t),
-      roll+.032*sin(t*.72),scale+.06*item.hot);
-    gl.uniform2f(motion,t,item.hot);
-    gl.drawElements(gl.TRIANGLES,item.count,gl.UNSIGNED_INT,0);
-    face.querySelector('img').hidden=true;
-    if(!reduced.matches)request();
-  }
-  const visible=new IntersectionObserver(([e])=>{item.active=e.isIntersecting;request()});
-  visible.observe(face);
-  document.addEventListener('visibilitychange',request);
-  reduced.addEventListener('change',request);
-  buffer.addEventListener('webglcontextlost',()=>{
-    visible.disconnect();
-    face.classList.remove('interactive','grabbing');
-    for(const attr of ['role','tabindex','aria-label'])face.removeAttribute(attr);
-    face.querySelector('img').hidden=false;
-    buffer.remove();
-  });
-})();
+    gl.uniform4f(view,azimuth+turn+.13*sin(t*.75),
+      pitch+lift+.045*sin(t),roll+.032*sin(t*.72),scale+.06*hot);
+    gl.uniform2f(motion,t,hot);
+    gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0);
+  };
+}
