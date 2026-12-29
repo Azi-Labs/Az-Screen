@@ -43,8 +43,7 @@
 /* 四角刻度沿着演示板定位，不占用或遮挡画布手势区域。 */
 .az-demo {
   --rim:color-mix(in srgb,var(--accent) 46%,transparent);
-  background:linear-gradient(138deg,#ffffff20,transparent 58%),color-mix(in srgb,var(--surface) 88%,transparent);
-  backdrop-filter:blur(22px) saturate(150%);
+  background:linear-gradient(138deg,#ffffff20,transparent 58%),color-mix(in srgb,var(--surface) 95%,transparent);
   box-shadow:inset 0 1px 1px #ffffff91,inset 0 -1px 1px #748dd429,0 2px 3px #1b32631c,
     0 0 0 1px #738cdf48,0 15px 24px -12px #283c8931,0 30px 75px -15px #34498e30;
 }
