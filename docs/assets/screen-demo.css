@@ -1,45 +1,91 @@
-/* 共用的截图演示。界面跟随宿主页面的字体、主题与间距。 */
-.az-demo {
-  width:100%; min-width:0; text-align:left; position:relative;
-  background:var(--surface); color:var(--text); overflow:hidden;
-  border:1px solid var(--border); border-radius:var(--radius-panel); box-shadow:var(--shadow-float);
-}
-.az-demo [hidden] { display:none !important; }
-.az-demo button {
-  display:inline-flex; align-items:center; justify-content:center; gap:6px;
-  margin:0; border:0; background:none; color:var(--text-2); font:inherit;
-  cursor:pointer; border-radius:var(--radius); padding:0; line-height:1;
-}
-.az-demo button:focus-visible, .az-demo canvas:focus-visible { outline:2px solid var(--prod-accent); outline-offset:-3px; }
-.az-demo button:hover { background:var(--bg-hover); color:var(--text); }
-.az-demo button:disabled { opacity:.38; cursor:default; }
-.az-demo button[aria-pressed="true"] { background:color-mix(in srgb,var(--prod-accent) 15%,transparent); color:var(--prod-accent); }
-.az-demo svg { width:19px; height:19px; flex:none; }
-.az-demo .shot-tools { display:flex; gap:4px; align-items:center; padding:8px 12px; font-size:13px; }
-.shot-tools button { height:36px; min-width:36px; }
-.shot-tools output { margin-left:auto; color:var(--muted); font:12px var(--mono); white-space:nowrap; }
-.shot-tools .stick { margin-left:7px; padding:0 12px; font-weight:600; color:var(--bg); background:var(--prod-accent); }
-.shot-tools .stick:hover { background:var(--prod-accent); color:var(--bg); filter:brightness(1.08); }
-.az-demo .shot-frame { position:relative; aspect-ratio: 960 / 570; isolation:isolate; }
-.shot-frame canvas { display:block; width:100%; height:auto; user-select:none; touch-action:none; outline-offset:-4px; }
+.az-demo { --edge:clamp(5px,.5vw,8px); text-align:left; position:relative; padding:var(--edge); background:var(--surface); border-radius:24px; box-shadow:0 26px 60px #1519561c,0 4px 10px #2333760d,0 0 0 1px var(--line); }
+.az-demo button { display:inline-flex; align-items:center; justify-content:center; gap:6px; border-radius:9px; line-height:1; }
+.az-demo button:focus-visible,.az-demo canvas:focus-visible { outline:3px solid var(--accent); outline-offset:-3px; }
+.az-demo button:not(:disabled):hover { background:var(--active); color:var(--text); }
+.az-demo button:disabled { opacity:.33; cursor:default; }
+.az-demo button[aria-pressed="true"] { background:var(--active); color:var(--accent); }
+.az-demo svg { width:20px; height:20px; }
+.az-demo .shot-tools { display:flex; align-items:center; justify-content:center; gap:5px; padding:9px 2px 3px; font-size:14px; }
+.shot-tools button { height:40px; min-width:40px; }
+.shot-tools .stick { margin-left:12px; padding:0 15px; font-weight:600; }
+.shot-tools .stick:not(:disabled):hover { color:white; background:#3454dd; }
+.az-demo .shot-frame { position:relative; aspect-ratio:960/570; isolation:isolate; border-radius:calc(24px - var(--edge)); overflow:hidden; }
+.shot-frame canvas { display:block; width:100%; height:auto; user-select:none; touch-action:none; }
 .shot-frame > canvas { cursor:crosshair; }
-.shot-frame .float-shot {
-  position:absolute; z-index:1; min-width:44px; min-height:44px; overflow:hidden; background:var(--bg);
-  border:2px solid white; border-radius:var(--radius); box-shadow:0 10px 33px #101a426b;
-}
-.float-shot canvas { height:100%; object-fit:contain; cursor:grab; }
+.shot-frame canvas:focus-visible { outline-color:white; }
+.shot-frame output { position:absolute; background:#111837c9; color:white; font:550 12px/1.5 var(--mono); padding:3px 8px; border-radius:6px; pointer-events:none; transform:translateY(calc(-100% - 6px)); }
+.shot-frame .float-shot { position:absolute; min-width:52px; min-height:52px; background:var(--surface); border:3px solid white; border-radius:10px; box-shadow:0 10px 33px #101a427a; }
+.float-shot[inert] { pointer-events:none; }
+.float-shot canvas { height:100%; object-fit:contain; cursor:grab; border-radius:7px; }
 .float-shot canvas:active { cursor:grabbing; }
-.az-demo .float-shot button { position:absolute; right:4px; top:4px; width:25px; height:25px; border-radius:50%; color:white; background:#101939b8; }
+.az-demo .float-shot button { position:absolute; right:4px; top:4px; width:30px; height:30px; border-radius:50%; color:white; background:#101939b8; }
 .az-demo .float-shot button:hover { background:#101939; color:white; }
-.az-demo .float-shot svg { width:15px; height:15px; }
-.az-demo .hint { color:var(--muted); font-size:13px; margin:0; padding:11px 15px; line-height:1.55; text-align:center; }
-@media (max-width:570px) {
-  .az-demo .shot-tools { gap:1px; padding:6px; }
-  .shot-tools button { height:34px; min-width:31px; }
-  .shot-tools .stick { margin-left:auto; padding:0 9px; }
-  .shot-tools output { display:none; }
-  .az-demo .hint { font-size:12px; padding:9px; }
+.az-demo .float-shot svg { width:16px; height:16px; }
+.az-demo .hint { color:var(--body); font-size:13px; margin:0 auto; padding:3px 8px 7px; line-height:1.55; text-align:center; }
+@media (max-width:1100px) {
+  .az-demo .shot-tools { gap:2px; }
+  .shot-tools button { min-width:38px; }
+  .shot-tools .stick { margin-left:5px; padding:0 11px; }
 }
-@media (max-width:355px) {
+@media (max-width:490px) {
+  .az-demo .shot-tools { padding:6px 0 0; gap:1px; justify-content:space-evenly; }
+  .shot-tools button { min-width:0; width:calc((100% - 75px)/6); }
+  .az-demo svg { width:18px; height:18px; }
+  .shot-tools .stick { margin-left:0; padding:0 7px; height:35px; width:auto; font-size:13px; }
+  .shot-frame output { font-size:10px; padding:1px 5px; transform:translateY(calc(-100% - 3px)); }
+  .az-demo .hint { font-size:12px; padding:4px 2px; }
+}
+@media(max-width:355px) {
   .shot-tools .stick { font-size:0; gap:0; }
+  .shot-tools button { width:calc((100% - 39px)/6); }
+}
+
+/* 四角刻度沿着演示板定位，不占用或遮挡画布手势区域。 */
+.az-demo {
+  --rim:color-mix(in srgb,var(--accent) 46%,transparent);
+  background:linear-gradient(138deg,#ffffff20,transparent 58%),color-mix(in srgb,var(--surface) 88%,transparent);
+  backdrop-filter:blur(22px) saturate(150%);
+  box-shadow:inset 0 1px 1px #ffffff91,inset 0 -1px 1px #748dd429,0 2px 3px #1b32631c,
+    0 0 0 1px #738cdf48,0 15px 24px -12px #283c8931,0 30px 75px -15px #34498e30;
+}
+.az-demo::before,.az-demo::after { content:""; pointer-events:none; position:absolute; }
+.az-demo::before {
+  --guide:linear-gradient(var(--rim),var(--rim));
+  inset:-13px;
+  background:var(--guide) top left/19px 1px,var(--guide) top left/1px 19px,
+    var(--guide) top right/19px 1px,var(--guide) top right/1px 19px,
+    var(--guide) bottom left/19px 1px,var(--guide) bottom left/1px 19px,
+    var(--guide) bottom right/19px 1px,var(--guide) bottom right/1px 19px;
+  background-repeat:no-repeat;
+}
+.az-demo::after {
+  inset:-1px; border-radius:25px; padding:1px;
+  background:linear-gradient(125deg,#33c8ff,#ffffffae 17%,#497fff55 53%,#bb78ff 84%,#ffffffab);
+  mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite:exclude;
+}
+@supports not (mask-composite:exclude) { .az-demo::after { display:none; } }
+.az-demo .shot-frame::after { content:""; pointer-events:none; position:absolute; inset:0; border-radius:inherit; box-shadow:inset 0 0 0 1px #ffffff35,inset 0 1px 4px #10135138; }
+.az-demo[data-playing] button[aria-pressed="true"] { color:inherit; background:none; }
+.az-demo .shot-tools[data-step="crop"] [data-tool="crop"],
+.az-demo .shot-tools[data-step="number"] [data-tool="number"],
+.az-demo .shot-tools[data-step="arrow"] [data-tool="arrow"] { background:var(--active); color:var(--accent); box-shadow:0 0 0 1px #547bff47; }
+@media(max-width:680px) {
+  .az-demo::before { inset:-8px; }
+}
+@media(prefers-reduced-motion:no-preference) {
+  @keyframes focus { from { opacity:0; transform:scale(1.06); } to { opacity:1; transform:scale(1); } }
+  @keyframes tap { from { transform:scale(.84); } }
+  .az-demo[data-playing]::before { animation:focus .8s cubic-bezier(.19,1,.22,1); }
+  .az-demo[data-playing] .shot-frame::before {
+    content:""; position:absolute; inset:auto 0 0; height:3px; z-index:2; pointer-events:none;
+    background:linear-gradient(90deg,#896aff,#67dfff 94%,white);
+    box-shadow:0 -1px 14px #60bfff8c;
+    transform:scaleX(var(--progress,0)); transform-origin:left;
+  }
+  .az-demo button { transition:background-color .2s,color .2s,box-shadow .2s; }
+  .az-demo button svg { transition:transform .17s ease-out; }
+  .az-demo button:not(:disabled):hover svg { transform:translateY(-2px); }
+  .az-demo button:active svg { transform:scale(.88); }
+  .az-demo button[aria-pressed="true"] svg { animation:tap .2s ease-out; }
 }
